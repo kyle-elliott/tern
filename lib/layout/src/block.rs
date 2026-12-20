@@ -208,13 +208,9 @@ fn inner(
 	input: LayoutInput,
 	parent_floats: Option<Floats<'_>>,
 ) -> LayoutOutput {
-	let mut items = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_block_items);
+	let mut items = crate::scratch::take(tree, |s| &mut s.block_items);
 	let output = inner_with_items(tree, node, input, parent_floats, &mut items);
-	if let Some(scratch) = tree.scratch() {
-		scratch.give_block_items(items);
-	}
+	crate::scratch::give(tree, |s| &mut s.block_items, items);
 	output
 }
 
@@ -529,10 +525,7 @@ fn inner_with_items(
 	let absolute_position_area = final_outer_size - resolved_border.sum_axes();
 	let absolute_position_offset = Point { x: resolved_border.left, y: resolved_border.top };
 	let area = Area { size: absolute_position_area, offset: absolute_position_offset };
-	let mut candidates = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_abs_candidates);
-	candidates.clear();
+	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
 	for item in items.iter() {
 		if item.position != Position::Absolute {
 			continue;
@@ -591,12 +584,8 @@ fn inner_with_items(
 	}
 
 	// 6. Place the absolutely positioned children
-	if !candidates.is_empty() {
-		absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
-	}
-	if let Some(scratch) = tree.scratch() {
-		scratch.give_abs_candidates(candidates);
-	}
+	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
 
 	output
 }

@@ -1368,10 +1368,10 @@ mod tests {
 			.iter()
 			.map(|&(x, cluster)| PlacedGlyph { x, cluster, ..PlacedGlyph::default() })
 			.collect();
-		let line = Line {
-			runs: vec![GlyphRun { glyphs, width: end, ..GlyphRun::default() }],
-			..Line::default()
-		};
+		let mut line = Line::default();
+		line
+			.runs
+			.push(GlyphRun { glyphs, width: end, ..GlyphRun::default() });
 		let mut shifts = Vec::new();
 		pin(&line, starts, pitch, inset, &mut shifts);
 		line.runs[0]

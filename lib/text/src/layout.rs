@@ -476,7 +476,7 @@ pub enum InlineItem {
 ///
 /// Equality compares the cheap fields first (sizes, the stops per line),
 /// where paragraphs that differ nearly always do, and the glyphs last.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Paragraph {
 	/// Writing mode used for this paragraph.
 	pub writing_mode: WritingMode,
@@ -506,6 +506,79 @@ pub struct Paragraph {
 	rtl:              bool,
 	/// The block edge at which a right-to-left stack of columns begins.
 	block_size:       f32,
+}
+
+impl PartialEq for Paragraph {
+	fn eq(&self, other: &Self) -> bool {
+		// Destructure every field so adding a field to `Paragraph` or `Line`
+		// forces updating this implementation. Compare cheap paragraph metrics
+		// and per-line geometry/stop ranges before touching any glyph runs or
+		// flat stop entries.
+		let Self {
+			writing_mode,
+			height,
+			width,
+			min_content,
+			max_content,
+			breaks,
+			lines,
+			stops,
+			empty_caret,
+			bidi,
+			rtl,
+			block_size,
+		} = self;
+		let Self {
+			writing_mode: o_writing_mode,
+			height: o_height,
+			width: o_width,
+			min_content: o_min_content,
+			max_content: o_max_content,
+			breaks: o_breaks,
+			lines: o_lines,
+			stops: o_stops,
+			empty_caret: o_empty_caret,
+			bidi: o_bidi,
+			rtl: o_rtl,
+			block_size: o_block_size,
+		} = other;
+		writing_mode == o_writing_mode
+			&& height == o_height
+			&& width == o_width
+			&& min_content == o_min_content
+			&& max_content == o_max_content
+			&& bidi == o_bidi
+			&& rtl == o_rtl
+			&& block_size == o_block_size
+			&& empty_caret == o_empty_caret
+			&& lines.len() == o_lines.len()
+			&& stops.len() == o_stops.len()
+			&& breaks == o_breaks
+			&& lines.iter().zip(o_lines).all(|(a, b)| {
+				let Line { y, height, baseline, width, stops, runs, boxes } = a;
+				let Line {
+					y: ob_y,
+					height: ob_height,
+					baseline: ob_baseline,
+					width: ob_width,
+					stops: ob_stops,
+					runs: ob_runs,
+					boxes: ob_boxes,
+				} = b;
+				y == ob_y
+					&& height == ob_height
+					&& baseline == ob_baseline
+					&& width == ob_width
+					&& stops == ob_stops
+					&& runs.len() == ob_runs.len()
+					&& boxes.len() == ob_boxes.len()
+			})
+			&& stops == o_stops
+			&& lines
+				.iter()
+				.zip(o_lines)
+				.all(|(a, b)| a.runs == b.runs && a.boxes == b.boxes)
+	}
 }
 
 /// One line box.

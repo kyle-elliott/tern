@@ -230,18 +230,10 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		}
 	}
 
-	let mut items = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_grid_items);
-	let mut placements = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_grid_placements);
-	let mut columns = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_grid_tracks);
-	let mut rows = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_grid_tracks);
+	let mut items = crate::scratch::take(tree, |s| &mut s.grid_items);
+	let mut placements = crate::scratch::take(tree, |s| &mut s.grid_placements);
+	let mut columns = crate::scratch::take(tree, |s| &mut s.grid_tracks);
+	let mut rows = crate::scratch::take(tree, |s| &mut s.grid_tracks);
 	let output = layout_with_scratch(
 		tree,
 		node,
@@ -252,12 +244,10 @@ pub fn layout(tree: &mut impl LayoutTree, node: NodeId, input: LayoutInput) -> L
 		&mut columns,
 		&mut rows,
 	);
-	if let Some(scratch) = tree.scratch() {
-		scratch.give_grid_tracks(rows);
-		scratch.give_grid_tracks(columns);
-		scratch.give_grid_placements(placements);
-		scratch.give_grid_items(items);
-	}
+	crate::scratch::give(tree, |s| &mut s.grid_tracks, rows);
+	crate::scratch::give(tree, |s| &mut s.grid_tracks, columns);
+	crate::scratch::give(tree, |s| &mut s.grid_placements, placements);
+	crate::scratch::give(tree, |s| &mut s.grid_items, items);
 	output
 }
 
@@ -684,10 +674,7 @@ fn layout_with_scratch(
 		top:    absolute_position_offset.y,
 		bottom: absolute_position_offset.y + absolute_position_area.height,
 	};
-	let mut candidates = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_abs_candidates);
-	candidates.clear();
+	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
 	for index in 0..tree.children(node).len() {
 		let child = tree.children(node)[index];
 		let child_style = tree.flow_style(child);
@@ -792,12 +779,8 @@ fn layout_with_scratch(
 		scrollable_overflow,
 		Baselines::from_first(grid_container_baseline),
 	);
-	if !candidates.is_empty() {
-		absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
-	}
-	if let Some(scratch) = tree.scratch() {
-		scratch.give_abs_candidates(candidates);
-	}
+	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
 	output
 }
 

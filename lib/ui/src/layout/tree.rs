@@ -2091,7 +2091,7 @@ impl<'a> Tree<'a> {
 			let paragraph = Rc::clone(paragraph);
 			let layout = &mut self.doc.nodes[n].layout;
 			if let Some(ifc) = layout.inline.as_deref_mut() {
-				ifc.update(paragraph, &[n], origin, &[]);
+				ifc.replace(paragraph, &[n], origin, &[]);
 			} else {
 				layout.inline =
 					Some(Box::new(InlineLayout::new(paragraph, vec![n], origin, Vec::new())));

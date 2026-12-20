@@ -396,13 +396,9 @@ fn compute_preliminary(
 
 	// 9. Flex Layout Algorithm
 
-	let mut flex_items = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_flex_items);
+	let mut flex_items = crate::scratch::take(tree, |s| &mut s.flex_items);
 	let output = compute_preliminary_with_items(tree, node, input, constants, &mut flex_items);
-	if let Some(scratch) = tree.scratch() {
-		scratch.give_flex_items(flex_items);
-	}
+	crate::scratch::give(tree, |s| &mut s.flex_items, flex_items);
 	output
 }
 
@@ -593,16 +589,10 @@ fn compute_preliminary_with_items(
 		Baselines::from_first(first_vertical_baseline),
 	);
 
-	let mut candidates = tree
-		.scratch()
-		.map_or_else(Vec::new, crate::Scratch::take_abs_candidates);
+	let mut candidates = crate::scratch::take(tree, |s| &mut s.abs_candidates);
 	collect_absolute_candidates(tree, node, &constants, &mut candidates);
-	if !candidates.is_empty() {
-		absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
-	}
-	if let Some(scratch) = tree.scratch() {
-		scratch.give_abs_candidates(candidates);
-	}
+	absolute::layout(tree, node, &candidates, &mut output.scrollable_overflow);
+	crate::scratch::give(tree, |s| &mut s.abs_candidates, candidates);
 	output
 }
 

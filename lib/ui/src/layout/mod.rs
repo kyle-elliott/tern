@@ -251,7 +251,8 @@ impl InlineLayout {
 
 	/// Updates this inline layout in place, reusing its existing backing buffers
 	/// for `spans`, `elements`, `segments`, `lines`, and `placements`. Returns
-	/// `true` when any observable geometry changed (matching `!same_geometry`).
+	/// `true` when the origin, spans, elements, line geometry or segments
+	/// changed.
 	fn update(
 		&mut self,
 		paragraph: Rc<text::Paragraph>,
@@ -288,6 +289,32 @@ impl InlineLayout {
 		self.paragraph = paragraph;
 		self.stop_bounds.set(None);
 		!same
+	}
+
+	/// Replaces this inline layout in place, reusing its existing backing
+	/// buffers without comparing against the previous geometry.
+	fn replace(
+		&mut self,
+		paragraph: Rc<text::Paragraph>,
+		spans: &[NodeId],
+		origin: Vec2,
+		elements: &[inline::InlineElement],
+	) {
+		self.origin = origin;
+		self.spans.clear();
+		self.spans.extend_from_slice(spans);
+		self.elements.clear();
+		self.elements.extend_from_slice(elements);
+		inline::segments_into(&paragraph, &mut self.segments, &mut self.lines);
+		inline::placements_into(
+			&self.segments,
+			&self.lines,
+			&self.spans,
+			&self.elements,
+			&mut self.placements,
+		);
+		self.paragraph = paragraph;
+		self.stop_bounds.set(None);
 	}
 
 	/// The top-left and bottom-right corners of the union of the

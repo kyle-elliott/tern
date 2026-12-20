@@ -1505,8 +1505,8 @@ impl Iterator for Fragments<'_> {
 
 #[cfg(test)]
 mod tests {
-	use super::same_but_boxes;
-	use crate::text::{BoxAlign, InlineItem, TextStyle};
+	use super::{same_but_boxes, segments, segments_update};
+	use crate::text::{self, BoxAlign, FontSystem, InlineItem, ParagraphStyle, TextStyle};
 
 	/// A text item of span `span` in the default style.
 	fn text(text: &str, span: u32) -> InlineItem {
@@ -1516,6 +1516,105 @@ mod tests {
 	/// A `width` px wide atomic box of span `span`.
 	fn boxed(width: f32, align: BoxAlign, span: u32) -> InlineItem {
 		InlineItem::Box { width, height: 10.0, baseline: 8.0, align, span }
+	}
+
+	#[test]
+	fn segments_update_matches_fresh_segments_and_reports_unchanged() {
+		let mut fonts = FontSystem::new();
+		let style = ParagraphStyle::default();
+		let lay = |fonts: &mut FontSystem, items: &[InlineItem], max_width: Option<f32>| {
+			text::layout(fonts, items, max_width, &style)
+		};
+
+		let empty = lay(&mut fonts, &[], Some(100.0));
+		let one_line = lay(
+			&mut fonts,
+			&[boxed(20.0, BoxAlign::Baseline, 1), boxed(20.0, BoxAlign::Baseline, 2)],
+			Some(100.0),
+		);
+		let two_lines = lay(
+			&mut fonts,
+			&[
+				boxed(30.0, BoxAlign::Baseline, 1),
+				boxed(30.0, BoxAlign::Baseline, 2),
+				boxed(30.0, BoxAlign::Baseline, 3),
+			],
+			Some(70.0),
+		);
+		let two_lines_mid_changed = lay(
+			&mut fonts,
+			&[
+				boxed(30.0, BoxAlign::Baseline, 1),
+				boxed(35.0, BoxAlign::Baseline, 2),
+				boxed(30.0, BoxAlign::Baseline, 3),
+			],
+			Some(70.0),
+		);
+		let two_lines_rebalanced = lay(
+			&mut fonts,
+			&[
+				boxed(45.0, BoxAlign::Baseline, 1),
+				boxed(30.0, BoxAlign::Baseline, 2),
+				boxed(30.0, BoxAlign::Baseline, 3),
+			],
+			Some(70.0),
+		);
+		let two_lines_shifted_boundary = lay(
+			&mut fonts,
+			&[
+				boxed(30.0, BoxAlign::Baseline, 1),
+				boxed(30.0, BoxAlign::Baseline, 2),
+				boxed(30.0, BoxAlign::Baseline, 3),
+			],
+			Some(40.0),
+		);
+		let three_lines = lay(
+			&mut fonts,
+			&[
+				boxed(30.0, BoxAlign::Baseline, 1),
+				boxed(30.0, BoxAlign::Baseline, 2),
+				boxed(30.0, BoxAlign::Baseline, 3),
+				boxed(30.0, BoxAlign::Baseline, 4),
+			],
+			Some(40.0),
+		);
+
+		assert_eq!(empty.lines.len(), 0);
+		assert_eq!(one_line.lines.len(), 1);
+		assert_eq!(two_lines.lines.len(), 2);
+		assert_eq!(two_lines_mid_changed.lines.len(), 2);
+		assert_eq!(two_lines_rebalanced.lines.len(), 2);
+		assert_eq!(two_lines_shifted_boundary.lines.len(), 3);
+		assert_eq!(three_lines.lines.len(), 4);
+
+		let cases: &[(&str, &text::Paragraph, &text::Paragraph)] = &[
+			("same two-line", &two_lines, &two_lines),
+			("same one-line", &one_line, &one_line),
+			("same zero-line", &empty, &empty),
+			("mid-line segment changed", &two_lines, &two_lines_mid_changed),
+			("same line count, fewer segs on line 0", &two_lines, &two_lines_rebalanced),
+			("same line count, more segs on line 0", &two_lines_rebalanced, &two_lines),
+			("fewer lines", &three_lines, &two_lines),
+			("more lines", &one_line, &two_lines),
+			("shifted line boundary", &two_lines, &two_lines_shifted_boundary),
+			("non-empty to zero lines", &two_lines, &empty),
+			("zero lines to non-empty", &empty, &one_line),
+		];
+
+		for &(name, old_para, new_para) in cases {
+			let (old_segs, old_lines) = segments(old_para);
+			let (expected_segs, expected_lines) = segments(new_para);
+			for check_same in [true, false] {
+				let mut out = old_segs.clone();
+				let mut lines = old_lines.clone();
+				let same = segments_update(new_para, &mut out, &mut lines, check_same);
+				let expected_same =
+					check_same && old_segs == expected_segs && old_lines == expected_lines;
+				assert_eq!(same, expected_same, "{name} (check_same={check_same}): same bool");
+				assert_eq!(out, expected_segs, "{name} (check_same={check_same}): segments");
+				assert_eq!(lines, expected_lines, "{name} (check_same={check_same}): lines");
+			}
+		}
 	}
 
 	#[test]
