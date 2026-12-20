@@ -14,12 +14,13 @@ use std::{
 	sync::Arc,
 };
 
-use cssparser::{Parser, Token};
+use cssparser::{CowRcStr, Delimiter, Parser, Token};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 use crate::{
 	CssList, CssText, ParseError,
-	diagnostic::{ResultAt, reject, unexpected},
+	diagnostic::{ResultAt, Text, reject, unexpected},
 };
 
 /// How a compound relates to the one before it.
@@ -938,12 +939,7 @@ pub fn selector_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Vec<Selector>> 
 	input.parse_comma_separated(|i| {
 		let draft = draft(i, Place::Plain)?;
 		let specificity = pack_specificity(draft.own_specificity());
-		let parts = draft
-			.parts
-			.into_iter()
-			.map(|(c, compound, _)| (c, compound))
-			.collect();
-		Ok(Selector { parts, pseudo_element: draft.pseudo_element, specificity })
+		Ok(Selector { parts: draft.parts.into(), pseudo_element: draft.pseudo_element, specificity })
 	})
 }
 
@@ -969,13 +965,18 @@ pub fn nested_selector_list<'i>(
 	if parents.iter().any(|p| p.pseudo_element.is_some()) {
 		return reject!("error.rules_cannot_nest_inside_a_pseudo_element_s");
 	}
-	let drafts = input.parse_comma_separated(|i| draft(i, Place::Nested))?;
 	let amp = unpack(parents.iter().map(|p| p.specificity).max().unwrap_or(0));
 	let mut out = Vec::new();
-	for draft in drafts {
+	loop {
+		input.skip_whitespace();
+		let draft = input.parse_until_before(Delimiter::Comma, |i| draft(i, Place::Nested))?;
 		draft.nest(parents, amp, &mut out)?;
+		match input.next() {
+			Err(_) => return Ok(out),
+			Ok(&Token::Comma) => {},
+			Ok(_) => unreachable!(),
+		}
 	}
-	Ok(out)
 }
 
 /// Where a selector stands, which decides what it may hold.
@@ -1014,14 +1015,15 @@ impl Place {
 }
 
 /// A complex selector as written, before `&` is resolved: compounds with the
-/// combinator before each and whether it holds `&`, a leading combinator
-/// (`> .x` in a nested rule) and the trailing pseudo-element.
+/// combinator before each, indices of compounds holding `&`, a leading
+/// combinator (`> .x` in a nested rule) and the trailing pseudo-element.
 struct Draft {
 	/// Combinator before the first compound (relative nested selectors).
 	leading:        Option<Combinator>,
-	/// Compounds left to right as in [`Selector::parts`], each flagged when
-	/// it holds `&`.
-	parts:          Vec<(Combinator, Compound, bool)>,
+	/// Compounds left to right as in [`Selector::parts`].
+	parts:          Vec<(Combinator, Compound)>,
+	/// Indices into [`Self::parts`] that held `&` (empty outside nesting).
+	amps:           SmallVec<[usize; 2]>,
 	/// Pseudo-element applying to the last compound.
 	pseudo_element: Option<PseudoElement>,
 }
@@ -1029,22 +1031,19 @@ struct Draft {
 impl Draft {
 	/// Specificity of what is written, `&` counting for nothing.
 	fn own_specificity(&self) -> (u32, u32, u32) {
-		let own = self
-			.parts
-			.iter()
-			.fold((0, 0, 0), |sum, (link, compound, _)| {
-				let (a, b, c) = compound.specificity();
-				// The lowered [part~=name] represents a pseudo-element, not an
-				// attribute.
-				add(
-					sum,
-					if *link == Combinator::Part {
-						(a, b - 1, c + 1)
-					} else {
-						(a, b, c)
-					},
-				)
-			});
+		let own = self.parts.iter().fold((0, 0, 0), |sum, (link, compound)| {
+			let (a, b, c) = compound.specificity();
+			// The lowered [part~=name] represents a pseudo-element, not an
+			// attribute.
+			add(
+				sum,
+				if *link == Combinator::Part {
+					(a, b - 1, c + 1)
+				} else {
+					(a, b, c)
+				},
+			)
+		});
 		add(own, (0, 0, u32::from(self.pseudo_element.is_some())))
 	}
 
@@ -1056,7 +1055,7 @@ impl Draft {
 		amp: (u32, u32, u32),
 		out: &mut Vec<Selector>,
 	) -> ResultAt<'i, ()> {
-		let amps = count(self.parts.iter().filter(|(_, _, has_amp)| *has_amp).count());
+		let amps = count(self.amps.len());
 		if amps > 0 && self.leading.is_some() {
 			return reject!("error.a_nested_selector_starting_with_a_combinator_cannot");
 		}
@@ -1065,18 +1064,58 @@ impl Draft {
 			specificity = add(specificity, amp);
 		}
 		let specificity = pack_specificity(specificity);
+		// Fast path for the common single-parent nesting case (e.g. `&:hover`,
+		// `&.active`, `> .child`): avoid intermediate `partial`/`next` Vecs and
+		// move `self.parts` without cloning its compounds.
+		if let [parent] = parents {
+			if amps == 0 {
+				let mut parts = Vec::with_capacity(parent.parts.len() + self.parts.len());
+				parts.extend_from_slice(&parent.parts);
+				for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
+					let combinator = match self.leading {
+						Some(leading) if i == 0 => leading,
+						_ => combinator,
+					};
+					parts.push((combinator, compound));
+				}
+				out.push(Selector {
+					parts: parts.into(),
+					pseudo_element: self.pseudo_element,
+					specificity,
+				});
+				return Ok(());
+			}
+			if amps == 1 {
+				let amp_index = self.amps[0];
+				let mut parts =
+					Vec::with_capacity(parent.parts.len() + self.parts.len().saturating_sub(1));
+				for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
+					if i != amp_index {
+						parts.push((combinator, compound));
+					} else if !splice_into(&mut parts, combinator, &parent.parts, compound) {
+						return Ok(());
+					}
+				}
+				out.push(Selector {
+					parts: parts.into(),
+					pseudo_element: self.pseudo_element,
+					specificity,
+				});
+				return Ok(());
+			}
+		}
 		let mut partial: Vec<Vec<(Combinator, Compound)>> = if amps == 0 {
 			// No `&`: the selector is relative to the parent.
 			parents.iter().map(|p| p.parts.to_vec()).collect()
 		} else {
 			vec![Vec::new()]
 		};
-		for (i, (combinator, compound, has_amp)) in self.parts.into_iter().enumerate() {
+		for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
 			let combinator = match self.leading {
 				Some(leading) if i == 0 => leading,
 				_ => combinator,
 			};
-			if !has_amp {
+			if !self.amps.contains(&i) {
 				for parts in &mut partial {
 					parts.push((combinator, compound.clone()));
 				}
@@ -1099,6 +1138,44 @@ impl Draft {
 		}));
 		Ok(())
 	}
+}
+
+/// Appends `parent` standing for `&` onto `out`, moving `extra` into the
+/// parent's subject without cloning `extra`. Returns `false` when the subject
+/// and `extra` exclude each other.
+fn splice_into(
+	out: &mut Vec<(Combinator, Compound)>,
+	combinator: Combinator,
+	parent: &[(Combinator, Compound)],
+	extra: Compound,
+) -> bool {
+	let Some(((last_c, last_compound), init)) = parent.split_last() else {
+		return true;
+	};
+	for (i, (c, compound)) in init.iter().enumerate() {
+		let c = if i == 0 { combinator } else { *c };
+		out.push((c, compound.clone()));
+	}
+	let c = if init.is_empty() { combinator } else { *last_c };
+	let mut subject = last_compound.clone();
+	for (mine, theirs) in [(&mut subject.tag, extra.tag), (&mut subject.id, extra.id)] {
+		match (&*mine, theirs) {
+			(Some(a), Some(b)) if *a != b => return false,
+			(None, Some(b)) => *mine = Some(b),
+			_ => {},
+		}
+	}
+	if !extra.classes.is_empty() {
+		subject.classes.extend(extra.classes.into_vec());
+	}
+	if !extra.attrs.is_empty() {
+		subject.attrs.extend(extra.attrs.into_vec());
+	}
+	if !extra.pseudo.is_empty() {
+		subject.pseudo.extend(extra.pseudo.into_vec());
+	}
+	out.push((c, subject));
+	true
 }
 
 /// `parts` followed by a parent selector standing for `&`: the parent's
@@ -1155,12 +1232,16 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 	};
 	input.skip_whitespace();
 	let mut parts = Vec::new();
+	let mut amps = SmallVec::new();
 	let mut combinator = Combinator::Descendant;
 	let mut pseudo_element = None;
 	loop {
 		let mut amp = false;
 		let (host, pe, part) = compound(input, place, &mut amp)?;
-		parts.push((combinator, host, amp));
+		if amp {
+			amps.push(parts.len());
+		}
+		parts.push((combinator, host));
 		if let Some(name) = part {
 			let mut subject = Compound::default();
 			subject.attrs.push(AttrSelector {
@@ -1183,7 +1264,7 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 				subject.pseudo = suffix.pseudo;
 			}
 			input.expect_exhausted()?;
-			parts.push((Combinator::Part, subject, false));
+			parts.push((Combinator::Part, subject));
 			break;
 		}
 		if pe.is_some() {
@@ -1238,7 +1319,7 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 			},
 		}
 	}
-	Ok(Draft { leading, parts, pseudo_element })
+	Ok(Draft { leading, parts, amps, pseudo_element })
 }
 
 /// Maps a pseudo-element name.
@@ -1293,11 +1374,14 @@ fn compound<'i>(
 					Token::Colon => {
 						let pe = match input.next()?.clone() {
 							Token::Ident(name) => {
-								let name = name.to_ascii_lowercase();
-								match pseudo_element_named(&name) {
+								let mut buf = [0u8; 64];
+								match crate::ascii_lower(&name, &mut buf).and_then(pseudo_element_named) {
 									Some(pe) => pe,
 									None => {
-										return reject!("error.unsupported_pseudo_element", name = name);
+										return reject!(
+											"error.unsupported_pseudo_element",
+											name = Text::Lowercase(name),
+										);
 									},
 								}
 							},
@@ -1324,70 +1408,64 @@ fn compound<'i>(
 						break;
 					},
 					Token::Ident(name) => {
-						let lower = name.to_ascii_lowercase();
-						if matches!(lower.as_str(), "before" | "after") {
-							pseudo_element = pseudo_element_named(&lower);
+						let mut buf = [0u8; 64];
+						let lower = crate::ascii_lower(&name, &mut buf);
+						if matches!(lower, Some("before" | "after")) {
+							pseudo_element = lower.and_then(pseudo_element_named);
 							any = true;
 							break;
 						}
-						out.pseudo.push(match lower.as_str() {
-							"hover" => PseudoClass::Hover,
-							"active" => PseudoClass::Active,
-							"focus" => PseudoClass::Focus,
-							"focus-visible" => PseudoClass::FocusVisible,
-							"focus-within" => PseudoClass::FocusWithin,
-							"first-child" => PseudoClass::FirstChild,
-							"last-child" => PseudoClass::LastChild,
-							"only-child" => PseudoClass::OnlyChild,
-							"first-of-type" => PseudoClass::NthOfType(Nth::FIRST),
-							"last-of-type" => PseudoClass::NthLastOfType(Nth::FIRST),
-							"only-of-type" => PseudoClass::Is(CssList::from([Selector {
-								parts:          CssList::from([(Combinator::Descendant, Compound {
-									pseudo: CssList::from([
-										PseudoClass::NthOfType(Nth::FIRST),
-										PseudoClass::NthLastOfType(Nth::FIRST),
-									]),
-									..Compound::default()
-								})]),
-								pseudo_element: None,
-								// Despite the two predicates, this is one pseudo-class.
-								specificity:    pack_specificity((0, 1, 0)),
-							}])),
-							"root" => PseudoClass::Root,
-							"scope" => PseudoClass::Scope,
-							"host" => PseudoClass::Host,
-							"empty" => PseudoClass::Empty,
-							"checked" => PseudoClass::Checked,
-							"disabled" => PseudoClass::Disabled,
-							"-stencil-backdrop-dark" => PseudoClass::BackdropDark,
-							"-stencil-backdrop-light" => PseudoClass::BackdropLight,
-							"-stencil-backdrop-busy" => PseudoClass::BackdropBusy,
+						out.pseudo.push(match lower {
+							Some("hover") => PseudoClass::Hover,
+							Some("active") => PseudoClass::Active,
+							Some("focus") => PseudoClass::Focus,
+							Some("focus-visible") => PseudoClass::FocusVisible,
+							Some("focus-within") => PseudoClass::FocusWithin,
+							Some("first-child") => PseudoClass::FirstChild,
+							Some("last-child") => PseudoClass::LastChild,
+							Some("only-child") => PseudoClass::OnlyChild,
+							Some("first-of-type") => PseudoClass::NthOfType(Nth::FIRST),
+							Some("last-of-type") => PseudoClass::NthLastOfType(Nth::FIRST),
+							Some("only-of-type") => PseudoClass::Is(CssList::Static(ONLY_OF_TYPE)),
+							Some("root") => PseudoClass::Root,
+							Some("scope") => PseudoClass::Scope,
+							Some("host") => PseudoClass::Host,
+							Some("empty") => PseudoClass::Empty,
+							Some("checked") => PseudoClass::Checked,
+							Some("disabled") => PseudoClass::Disabled,
+							Some("-stencil-backdrop-dark") => PseudoClass::BackdropDark,
+							Some("-stencil-backdrop-light") => PseudoClass::BackdropLight,
+							Some("-stencil-backdrop-busy") => PseudoClass::BackdropBusy,
 							_ => {
-								return reject!("error.unsupported_pseudo_class", lower = lower);
+								return reject!(
+									"error.unsupported_pseudo_class",
+									lower = Text::Lowercase(name),
+								);
 							},
 						});
 					},
 					Token::Function(name) => {
-						let lower = name.to_ascii_lowercase();
+						let mut buf = [0u8; 64];
+						let lower = crate::ascii_lower(&name, &mut buf);
 						let inner = place.argument();
 						let mut args = |place| {
 							input
 								.parse_nested_block(|i| arguments(i, place))
 								.map(CssList::from)
 						};
-						let pseudo = match lower.as_str() {
-							"host" => {
+						let pseudo = match lower {
+							Some("host") => {
 								out.pseudo.push(PseudoClass::Host);
 								PseudoClass::Is(args(inner)?)
 							},
-							"not" => PseudoClass::Not(args(inner)?),
-							"is" => PseudoClass::Is(args(inner)?),
-							"where" => PseudoClass::Where(args(inner)?),
-							"has" if place.allows_has() => PseudoClass::Has(args(Place::Has)?),
-							"has" => {
+							Some("not") => PseudoClass::Not(args(inner)?),
+							Some("is") => PseudoClass::Is(args(inner)?),
+							Some("where") => PseudoClass::Where(args(inner)?),
+							Some("has") if place.allows_has() => PseudoClass::Has(args(Place::Has)?),
+							Some("has") => {
 								return reject!("error.has_cannot_stand_inside_a_has_argument");
 							},
-							_ => input.parse_nested_block(|i| structural(lower, i, inner))?,
+							_ => input.parse_nested_block(|i| structural(&name, lower, i, inner))?,
 						};
 						out.pseudo.push(pseudo);
 					},
@@ -1414,22 +1492,36 @@ fn compound<'i>(
 /// unless written, links each to the anchor). No `&`, no pseudo-element.
 fn arguments<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Vec<Selector>> {
 	input.parse_comma_separated(|i| {
-		let draft = draft(i, place)?;
+		let mut draft = draft(i, place)?;
 		if draft.pseudo_element.is_some() {
 			return reject!("error.pseudo_elements_are_not_allowed_in_a_selector");
 		}
 		let specificity = pack_specificity(draft.own_specificity());
-		let mut parts: CssList<_> = draft
-			.parts
-			.into_iter()
-			.map(|(combinator, compound, _)| (combinator, compound))
-			.collect();
 		if let Some(link) = draft.leading {
-			parts[0].0 = link;
+			draft.parts[0].0 = link;
 		}
-		Ok(Selector { parts, pseudo_element: None, specificity })
+		Ok(Selector { parts: draft.parts.into(), pseudo_element: None, specificity })
 	})
 }
+
+/// Static lowering of `:only-of-type` (`:is(:first-of-type:last-of-type)`),
+/// keeping specificity `(0, 1, 0)`.
+const ONLY_OF_TYPE: &[Selector] = &[Selector {
+	parts:          CssList::Static(&[(Combinator::Descendant, Compound {
+		tag:     None,
+		id:      None,
+		classes: CssList::Static(&[]),
+		attrs:   CssList::Static(&[]),
+		pseudo:  CssList::Static(&[
+			PseudoClass::NthOfType(Nth::FIRST),
+			PseudoClass::NthLastOfType(Nth::FIRST),
+		]),
+	})]),
+	pseudo_element: None,
+	// Despite the two predicates, this is one pseudo-class: pack_specificity((0,
+	// 1, 0)).
+	specificity:    1 << 10,
+}];
 
 /// Parses a comma-separated compound list (`of S` arguments) standing at
 /// `place`.
@@ -1449,7 +1541,12 @@ fn compound_list<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Vec<C
 /// standing at `place`. Any other name is reported as unsupported before its
 /// arguments are read, which another grammar (`:host(.a)`) would fail as an
 /// unexpected token.
-fn structural<'i>(name: String, input: &mut Parser<'i>, place: Place) -> ResultAt<'i, PseudoClass> {
+fn structural<'i>(
+	raw_name: &CowRcStr<'i>,
+	lower: Option<&str>,
+	input: &mut Parser<'i>,
+	place: Place,
+) -> ResultAt<'i, PseudoClass> {
 	let nth = |i: &mut Parser<'i>| -> ResultAt<'i, Nth> {
 		let (a, b) = cssparser::parse_nth(i)?;
 		Ok(Nth { a, b })
@@ -1460,18 +1557,23 @@ fn structural<'i>(name: String, input: &mut Parser<'i>, place: Place) -> ResultA
 		}
 		Ok(None)
 	};
-	Ok(match name.as_str() {
-		"nth-child" => {
+	Ok(match lower {
+		Some("nth-child") => {
 			let n = nth(input)?;
 			PseudoClass::NthChild(n, of(input)?)
 		},
-		"nth-last-child" => {
+		Some("nth-last-child") => {
 			let n = nth(input)?;
 			PseudoClass::NthLastChild(n, of(input)?)
 		},
-		"nth-of-type" => PseudoClass::NthOfType(nth(input)?),
-		"nth-last-of-type" => PseudoClass::NthLastOfType(nth(input)?),
-		_ => return reject!("error.unsupported_pseudo_class_2", name = name),
+		Some("nth-of-type") => PseudoClass::NthOfType(nth(input)?),
+		Some("nth-last-of-type") => PseudoClass::NthLastOfType(nth(input)?),
+		_ => {
+			return reject!(
+				"error.unsupported_pseudo_class_2",
+				name = Text::Lowercase(raw_name.clone()),
+			);
+		},
 	})
 }
 

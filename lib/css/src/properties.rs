@@ -4,16 +4,19 @@
 use std::{
 	fmt,
 	hash::{Hash, Hasher},
+	sync::Arc,
 };
 
-use cssparser::{ParseError as CssError, Parser, Token};
+use cssparser::{Delimiter, ParseError as CssError, Parser, Token};
+use smallvec::SmallVec;
 use stencil_color::Rgba;
 
 use crate::{
-	CssBox, CssText,
+	CssBox, CssList, CssShared, CssText,
 	diagnostic::{Cause, ResultAt, Text, reject, unexpected},
 	keywords::Keyword as K,
 	registry::Syntax,
+	timing::TimingFunction,
 	values::{
 		self, BgRepeat, BgSize, ContentItem, CssWide, GridLine, Image, InsetRect, Length, Ligatures,
 		PaintFallback, Position, RepeatStyle, ScrollAxis, Scroller, Timeline, TrackList, TrackSize,
@@ -872,11 +875,20 @@ impl Property {
 	/// ([`crate::register_property`]).
 	#[must_use]
 	pub fn from_name(name: &str) -> Option<Self> {
+		let mut buf = [0u8; 64];
+		if let Some(lower) = crate::ascii_lower(name, &mut buf) {
+			if let Some(p) = Self::lookup(lower) {
+				return Some(p);
+			}
+			if let Some((_, p)) = ALIASES.iter().find(|(n, _)| *n == lower) {
+				return Some(*p);
+			}
+		}
 		let registered = &Self::all_longhands()[BUILTIN_LONGHAND_COUNT..];
-		let lower = name.to_ascii_lowercase();
-		Self::lookup(&lower)
-			.or_else(|| ALIASES.iter().find(|(n, _)| *n == lower).map(|(_, p)| *p))
-			.or_else(|| registered.iter().copied().find(|p| p.name() == lower))
+		registered
+			.iter()
+			.copied()
+			.find(|p| p.name().eq_ignore_ascii_case(name))
 	}
 
 	/// The parsed initial value (`None` for shorthands and custom properties).
@@ -891,16 +903,23 @@ impl Property {
 /// Translates legacy `-webkit-mask-composite` operators to standard ones.
 #[must_use]
 pub fn translate_webkit_mask_composite(raw: &str) -> String {
-	raw.split(',')
-		.map(|op| match op.trim().to_ascii_lowercase().as_str() {
-			"xor" => "exclude".to_owned(),
-			"source-over" => "add".to_owned(),
-			"source-in" => "intersect".to_owned(),
-			"source-out" => "subtract".to_owned(),
-			_ => op.trim().to_owned(),
-		})
-		.collect::<Vec<_>>()
-		.join(",")
+	let mut out = String::with_capacity(raw.len());
+	let mut buf = [0u8; 64];
+	for (i, op) in raw.split(',').enumerate() {
+		if i > 0 {
+			out.push(',');
+		}
+		let trimmed = op.trim();
+		let mapped = match crate::ascii_lower(trimmed, &mut buf) {
+			Some("xor") => "exclude",
+			Some("source-over") => "add",
+			Some("source-in") => "intersect",
+			Some("source-out") => "subtract",
+			_ => trimmed,
+		};
+		out.push_str(mapped);
+	}
+	out
 }
 
 /// Parses a CSS-wide keyword.
@@ -1102,11 +1121,158 @@ fn length_or<'i>(input: &mut Parser<'i>, allowed: &[K], unitless: bool) -> Resul
 	values::length(input, unitless).map(Value::Length)
 }
 
+/// Parses a comma-separated list into a stack-backed `SmallVec`, avoiding a
+/// heap allocation for short lists.
+fn parse_comma_small<'i, T, const N: usize>(
+	input: &mut Parser<'i>,
+	mut parse: impl FnMut(&mut Parser<'i>) -> ResultAt<'i, T>,
+) -> ResultAt<'i, SmallVec<[T; N]>> {
+	let mut values = SmallVec::new();
+	loop {
+		input.skip_whitespace();
+		values.push(input.parse_until_before(Delimiter::Comma, &mut parse)?);
+		match input.next() {
+			Err(_) => return Ok(values),
+			Ok(&Token::Comma) => {},
+			Ok(_) => unreachable!(),
+		}
+	}
+}
+
+/// Parses a comma-separated list directly into a [`CssShared`] without an
+/// intermediate heap `Vec` for lists up to 4 items.
+fn parse_comma_shared<'i, T>(
+	input: &mut Parser<'i>,
+	mut parse: impl FnMut(&mut Parser<'i>) -> ResultAt<'i, T>,
+) -> ResultAt<'i, CssShared<T>> {
+	input.skip_whitespace();
+	let first = input.parse_until_before(Delimiter::Comma, &mut parse)?;
+	if input.next().is_err() {
+		return Ok(CssShared::from(Arc::from([first])));
+	}
+	let mut items = SmallVec::<[T; 4]>::new();
+	items.push(first);
+	loop {
+		input.skip_whitespace();
+		items.push(input.parse_until_before(Delimiter::Comma, &mut parse)?);
+		match input.next() {
+			Err(_) => return Ok(CssShared::from(Arc::from_iter(items))),
+			Ok(&Token::Comma) => {},
+			Ok(_) => unreachable!(),
+		}
+	}
+}
+
+const DEFAULT_IMAGES: &[Image] = &[Image::None];
+const DEFAULT_POSITIONS: &[Position] =
+	&[Position { x: Length::Percent(0.0), y: Length::Percent(0.0) }];
+const DEFAULT_SIZES: &[BgSize] = &[BgSize::Explicit(None, None)];
+const DEFAULT_REPEATS: &[BgRepeat] = &[BgRepeat { x: RepeatStyle::Repeat, y: RepeatStyle::Repeat }];
+const DEFAULT_ZERO_TIMES: &[f32] = &[0.0];
+const DEFAULT_ONE_COUNTS: &[f32] = &[1.0];
+const DEFAULT_ANIMATION_NONE: &[Option<CssText>] = &[None];
+const DEFAULT_AUTO_TRACKS: &[TrackSize] = &[TrackSize::Auto];
+
+fn shared_image(image: Image) -> CssShared<Image> {
+	if matches!(image, Image::None) {
+		CssShared::Static(DEFAULT_IMAGES)
+	} else {
+		CssShared::from(Arc::from([image]))
+	}
+}
+
+fn shared_position(pos: Position) -> CssShared<Position> {
+	if pos == DEFAULT_POSITIONS[0] {
+		CssShared::Static(DEFAULT_POSITIONS)
+	} else {
+		CssShared::from(Arc::from([pos]))
+	}
+}
+
+fn shared_size(size: BgSize) -> CssShared<BgSize> {
+	if size == DEFAULT_SIZES[0] {
+		CssShared::Static(DEFAULT_SIZES)
+	} else {
+		CssShared::from(Arc::from([size]))
+	}
+}
+
+fn shared_repeat(repeat: BgRepeat) -> CssShared<BgRepeat> {
+	if repeat == DEFAULT_REPEATS[0] {
+		CssShared::Static(DEFAULT_REPEATS)
+	} else {
+		CssShared::from(Arc::from([repeat]))
+	}
+}
+
+fn shared_time(time: f32) -> CssShared<f32> {
+	if time.to_bits() == 0.0_f32.to_bits() {
+		CssShared::Static(DEFAULT_ZERO_TIMES)
+	} else {
+		CssShared::from(Arc::from([time]))
+	}
+}
+
+fn shared_timing(timing: TimingFunction) -> CssShared<TimingFunction> {
+	const EASE: &[TimingFunction] = &[TimingFunction::EASE];
+	const EASE_IN: &[TimingFunction] = &[TimingFunction::EASE_IN];
+	const EASE_OUT: &[TimingFunction] = &[TimingFunction::EASE_OUT];
+	const EASE_IN_OUT: &[TimingFunction] = &[TimingFunction::EASE_IN_OUT];
+	const LINEAR: &[TimingFunction] = &[TimingFunction::Linear];
+	if timing == TimingFunction::EASE {
+		CssShared::Static(EASE)
+	} else if timing == TimingFunction::EASE_IN {
+		CssShared::Static(EASE_IN)
+	} else if timing == TimingFunction::EASE_OUT {
+		CssShared::Static(EASE_OUT)
+	} else if timing == TimingFunction::EASE_IN_OUT {
+		CssShared::Static(EASE_IN_OUT)
+	} else if timing == TimingFunction::Linear {
+		CssShared::Static(LINEAR)
+	} else {
+		CssShared::from(Arc::from([timing]))
+	}
+}
+
+fn shared_keyword(k: K) -> CssShared<K> {
+	const PADDING_BOX: &[K] = &[K::PaddingBox];
+	const BORDER_BOX: &[K] = &[K::BorderBox];
+	const CONTENT_BOX: &[K] = &[K::ContentBox];
+	const ADD: &[K] = &[K::Add];
+	const MATCH_SOURCE: &[K] = &[K::MatchSource];
+	const NORMAL: &[K] = &[K::Normal];
+	const NONE: &[K] = &[K::None];
+	const RUNNING: &[K] = &[K::Running];
+	const FORWARDS: &[K] = &[K::Forwards];
+	const BOTH: &[K] = &[K::Both];
+	match k {
+		K::PaddingBox => CssShared::Static(PADDING_BOX),
+		K::BorderBox => CssShared::Static(BORDER_BOX),
+		K::ContentBox => CssShared::Static(CONTENT_BOX),
+		K::Add => CssShared::Static(ADD),
+		K::MatchSource => CssShared::Static(MATCH_SOURCE),
+		K::Normal => CssShared::Static(NORMAL),
+		K::None => CssShared::Static(NONE),
+		K::Running => CssShared::Static(RUNNING),
+		K::Forwards => CssShared::Static(FORWARDS),
+		K::Both => CssShared::Static(BOTH),
+		other => CssShared::from(Arc::from([other])),
+	}
+}
+
+fn shared_transition_target(target: TransitionTarget) -> CssShared<TransitionTarget> {
+	const ALL: &[TransitionTarget] = &[TransitionTarget::All];
+	const NONE: &[TransitionTarget] = &[TransitionTarget::None];
+	match target {
+		TransitionTarget::All => CssShared::Static(ALL),
+		TransitionTarget::None => CssShared::Static(NONE),
+		other => CssShared::from(Arc::from([other])),
+	}
+}
+
 /// Parses a comma-separated list of keywords.
 fn kw_list<'i>(input: &mut Parser<'i>, allowed: &[K]) -> ResultAt<'i, Value> {
-	input
-		.parse_comma_separated(|i| values::keyword(i, allowed))
-		.map(|list| Value::Keywords(list.into()))
+	parse_comma_shared(input, |i| values::keyword(i, allowed)).map(Value::Keywords)
 }
 
 /// Parses a space-separated set of keywords (`none` / `normal` alone allowed if
@@ -1115,7 +1281,7 @@ fn kw_set<'i>(input: &mut Parser<'i>, alone: K, allowed: &[K]) -> ResultAt<'i, V
 	if input.try_parse(|i| values::keyword(i, &[alone])).is_ok() {
 		return Ok(Value::Keyword(alone));
 	}
-	let mut list = Vec::new();
+	let mut list = SmallVec::<[K; 4]>::new();
 	while let Ok(k) = input.try_parse(|i| values::keyword(i, allowed)) {
 		if list.contains(&k) {
 			return reject!("error.duplicate", detail = k.name());
@@ -1125,7 +1291,7 @@ fn kw_set<'i>(input: &mut Parser<'i>, alone: K, allowed: &[K]) -> ResultAt<'i, V
 	if list.is_empty() {
 		return reject!("error.expected_a_keyword");
 	}
-	Ok(Value::Keywords(list.into()))
+	Ok(Value::Keywords(CssShared::from(Arc::from_iter(list))))
 }
 
 /// Parses `contain`: `none | strict | content | [size || inline-size ||
@@ -1274,7 +1440,7 @@ fn font_variation_settings<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 	{
 		return Ok(Value::Keyword(K::Normal));
 	}
-	let settings = input.parse_comma_separated(|input| {
+	let settings = parse_comma_shared(input, |input| {
 		let tag = input.expect_string()?;
 		let Ok(tag) = <[u8; 4]>::try_from(tag.as_bytes()) else {
 			return Err(CssError::custom(Cause::Literal(
@@ -1288,7 +1454,7 @@ fn font_variation_settings<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 		}
 		Ok((tag, input.expect_number()?))
 	})?;
-	Ok(Value::FontVariations(settings.into()))
+	Ok(Value::FontVariations(settings))
 }
 
 /// Parses a `font-weight`.
@@ -1296,12 +1462,15 @@ fn font_weight<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 	let token = input.next()?.clone();
 	match token {
 		Token::Number { value, .. } if (1.0..=1000.0).contains(&value) => Ok(Value::Number(value)),
-		Token::Ident(name) => match name.to_ascii_lowercase().as_str() {
-			"normal" => Ok(Value::Number(400.0)),
-			"bold" => Ok(Value::Number(700.0)),
-			"bolder" => Ok(Value::Keyword(K::Bolder)),
-			"lighter" => Ok(Value::Keyword(K::Lighter)),
-			_ => reject!("error.unexpected_in_font_weight", name = name),
+		Token::Ident(name) => {
+			let mut buf = [0u8; 64];
+			match crate::ascii_lower(&name, &mut buf) {
+				Some("normal") => Ok(Value::Number(400.0)),
+				Some("bold") => Ok(Value::Number(700.0)),
+				Some("bolder") => Ok(Value::Keyword(K::Bolder)),
+				Some("lighter") => Ok(Value::Keyword(K::Lighter)),
+				_ => reject!("error.unexpected_in_font_weight", name = name),
+			}
 		},
 		t => unexpected(t),
 	}
@@ -1342,19 +1511,27 @@ fn font_size<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 	values::length(input, false).map(Value::Length)
 }
 
+/// Parses one `transition-property` target without allocating for known
+/// properties, `all`, or `none`.
+fn transition_target<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TransitionTarget> {
+	let raw = input.expect_ident()?;
+	let mut buf = [0u8; 64];
+	if let Some(lower) = crate::ascii_lower(raw, &mut buf) {
+		match lower {
+			"all" => return Ok(TransitionTarget::All),
+			"none" => return Ok(TransitionTarget::None),
+			_ => {},
+		}
+	}
+	Ok(Property::from_name(raw).map_or_else(
+		|| TransitionTarget::Unknown(raw.to_ascii_lowercase().into()),
+		TransitionTarget::Property,
+	))
+}
+
 /// Parses `transition-property`.
 fn transition_properties<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
-	input
-		.parse_comma_separated(|i| {
-			let name = values::ident_lower(i)?;
-			Ok(match name.as_str() {
-				"all" => TransitionTarget::All,
-				"none" => TransitionTarget::None,
-				_ => Property::from_name(&name)
-					.map_or(TransitionTarget::Unknown(name.into()), TransitionTarget::Property),
-			})
-		})
-		.map(|list| Value::TransitionProperties(list.into()))
+	parse_comma_shared(input, transition_target).map(Value::TransitionProperties)
 }
 
 /// Parses an `animation-name` entry.
@@ -1379,16 +1556,17 @@ fn timeline<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Timeline> {
 			let mut scroller = None;
 			let mut axis = None;
 			while !i.is_exhausted() {
-				let name = values::ident_lower(i)?;
-				match name.as_str() {
-					"nearest" if scroller.is_none() => scroller = Some(Scroller::Nearest),
-					"root" if scroller.is_none() => scroller = Some(Scroller::Root),
-					"self" if scroller.is_none() => scroller = Some(Scroller::Itself),
-					"block" if axis.is_none() => axis = Some(ScrollAxis::Block),
-					"inline" if axis.is_none() => axis = Some(ScrollAxis::Inline),
-					"x" if axis.is_none() => axis = Some(ScrollAxis::X),
-					"y" if axis.is_none() => axis = Some(ScrollAxis::Y),
-					_ => return reject!("error.unexpected_in_scroll", name = name),
+				let name = i.expect_ident_cloned()?;
+				let mut buf = [0u8; 64];
+				match crate::ascii_lower(&name, &mut buf) {
+					Some("nearest") if scroller.is_none() => scroller = Some(Scroller::Nearest),
+					Some("root") if scroller.is_none() => scroller = Some(Scroller::Root),
+					Some("self") if scroller.is_none() => scroller = Some(Scroller::Itself),
+					Some("block") if axis.is_none() => axis = Some(ScrollAxis::Block),
+					Some("inline") if axis.is_none() => axis = Some(ScrollAxis::Inline),
+					Some("x") if axis.is_none() => axis = Some(ScrollAxis::X),
+					Some("y") if axis.is_none() => axis = Some(ScrollAxis::Y),
+					_ => return reject!("error.unexpected_in_scroll", name = Text::Lowercase(name)),
 				}
 			}
 			Ok(Timeline::Scroll(scroller.unwrap_or_default(), axis.unwrap_or_default()))
@@ -1571,14 +1749,15 @@ fn clip_box<'i>(input: &mut Parser<'i>) -> ResultAt<'i, values::ClipBox> {
 	use values::ClipBox as B;
 
 	let name = input.expect_ident()?;
-	Ok(match name.to_ascii_lowercase().as_str() {
-		"border-box" => B::Border,
-		"padding-box" => B::Padding,
-		"content-box" => B::Content,
-		"margin-box" => B::Margin,
-		"fill-box" => B::Fill,
-		"stroke-box" => B::Stroke,
-		"view-box" => B::View,
+	let mut buf = [0u8; 64];
+	Ok(match crate::ascii_lower(name, &mut buf) {
+		Some("border-box") => B::Border,
+		Some("padding-box") => B::Padding,
+		Some("content-box") => B::Content,
+		Some("margin-box") => B::Margin,
+		Some("fill-box") => B::Fill,
+		Some("stroke-box") => B::Stroke,
+		Some("view-box") => B::View,
 		_ => return reject!("error.invalid_clip_box"),
 	})
 }
@@ -1633,10 +1812,12 @@ fn clip_shape<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, values::Clip
 		}
 	}
 
-	let name = input.expect_function()?.to_ascii_lowercase();
+	let name = input.expect_function()?.clone();
+	let mut buf = [0u8; 64];
+	let lower = crate::ascii_lower(&name, &mut buf);
 	input.parse_nested_block(|i| {
-		Ok(match name.as_str() {
-			"inset" => {
+		Ok(match lower {
+			Some("inset") => {
 				let [top, right, bottom, left] = sides(i, |i| values::length_with_dpi(i, false, dpi))?;
 				let radii = if i.try_parse(|i| i.expect_ident_matching("round")).is_ok() {
 					corner_radii(i, dpi)?
@@ -1645,11 +1826,11 @@ fn clip_shape<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, values::Clip
 				};
 				S::Inset(InsetRect { top, right, bottom, left, radii })
 			},
-			"circle" => {
+			Some("circle") => {
 				let r = i.try_parse(|i| radius(i, dpi)).unwrap_or(R::ClosestSide);
 				S::Circle(r, center(i, dpi)?)
 			},
-			"ellipse" => {
+			Some("ellipse") => {
 				let (x, y) = if let Ok(x) = i.try_parse(|i| radius(i, dpi)) {
 					(x, radius(i, dpi)?)
 				} else {
@@ -1657,7 +1838,7 @@ fn clip_shape<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, values::Clip
 				};
 				S::Ellipse(x, y, center(i, dpi)?)
 			},
-			"polygon" => {
+			Some("polygon") => {
 				let rule = rule(i)?;
 				let points = i.parse_comma_separated(|i| {
 					Ok((
@@ -1667,7 +1848,7 @@ fn clip_shape<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, values::Clip
 				})?;
 				S::Polygon(rule, points.into())
 			},
-			"path" => {
+			Some("path") => {
 				let rule = rule(i)?;
 				let data = i.expect_string()?;
 				let Some(path) =
@@ -1677,7 +1858,7 @@ fn clip_shape<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, values::Clip
 				};
 				S::Path(rule, path)
 			},
-			_ => return reject!("error.unsupported_clip_shape", name = name),
+			_ => return reject!("error.unsupported_clip_shape", name = Text::Lowercase(name.clone())),
 		})
 	})
 }
@@ -1720,7 +1901,7 @@ fn list_style_type<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 
 /// Parses one `<image>` or `none` (`list-style-image`, `-stencil-rim`).
 fn one_image<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
-	values::image(input).map(|i| Value::Images([i].into()))
+	values::image(input).map(|i| Value::Images(shared_image(i)))
 }
 
 /// Parses one border-corner radius (`h [v]`).
@@ -1968,18 +2149,18 @@ pub fn longhand<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, 
 			color_value(input)
 		},
 		P::ColorScheme => color_scheme(input),
-		P::BackgroundImage | P::MaskImage => input
-			.parse_comma_separated(values::image)
-			.map(|list| Value::Images(list.into())),
-		P::BackgroundPosition | P::MaskPosition => input
-			.parse_comma_separated(values::position)
-			.map(|list| Value::Positions(list.into())),
-		P::BackgroundSize | P::MaskSize => input
-			.parse_comma_separated(values::bg_size)
-			.map(|list| Value::Sizes(list.into())),
-		P::BackgroundRepeat | P::MaskRepeat => input
-			.parse_comma_separated(values::bg_repeat)
-			.map(|list| Value::Repeats(list.into())),
+		P::BackgroundImage | P::MaskImage => {
+			parse_comma_shared(input, values::image).map(Value::Images)
+		},
+		P::BackgroundPosition | P::MaskPosition => {
+			parse_comma_shared(input, values::position).map(Value::Positions)
+		},
+		P::BackgroundSize | P::MaskSize => {
+			parse_comma_shared(input, values::bg_size).map(Value::Sizes)
+		},
+		P::BackgroundRepeat | P::MaskRepeat => {
+			parse_comma_shared(input, values::bg_repeat).map(Value::Repeats)
+		},
 		P::BackgroundOrigin | P::MaskOrigin => kw_list(input, BOXES),
 		P::BackgroundClip => kw_list(input, BG_CLIP),
 		P::MaskClip => kw_list(input, MASK_CLIP),
@@ -2031,7 +2212,7 @@ pub fn longhand<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, 
 		P::MixBlendMode => kw(input, BLEND),
 		P::ClipPath => clip_path(input),
 		P::Zoom => zoom(input),
-		P::FontFamily => values::font_families(input).map(|list| Value::FontFamilies(list.into())),
+		P::FontFamily => parse_comma_shared(input, values::font_family).map(Value::FontFamilies),
 		P::FontSize => font_size(input),
 		P::FontWeight => font_weight(input),
 		P::FontStyle => font_style(input),
@@ -2122,30 +2303,22 @@ pub fn longhand<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, 
 		P::Visibility => kw(input, &[K::Visible, K::Hidden, K::Collapse]),
 		P::TransitionProperty => transition_properties(input),
 		P::TransitionDuration | P::TransitionDelay | P::AnimationDuration | P::AnimationDelay => {
-			input
-				.parse_comma_separated(values::time)
-				.map(|list| Value::Times(list.into()))
+			parse_comma_shared(input, values::time).map(Value::Times)
 		},
-		P::TransitionTimingFunction | P::AnimationTimingFunction => input
-			.parse_comma_separated(values::timing)
-			.map(|list| Value::Timings(list.into())),
-		P::AnimationName => input
-			.parse_comma_separated(animation_name)
-			.map(|list| Value::AnimationNames(list.into())),
-		P::AnimationIterationCount => input
-			.parse_comma_separated(iteration_count)
-			.map(|list| Value::IterationCounts(list.into())),
+		P::TransitionTimingFunction | P::AnimationTimingFunction => {
+			parse_comma_shared(input, values::timing).map(Value::Timings)
+		},
+		P::AnimationName => parse_comma_shared(input, animation_name).map(Value::AnimationNames),
+		P::AnimationIterationCount => {
+			parse_comma_shared(input, iteration_count).map(Value::IterationCounts)
+		},
 		P::AnimationDirection => {
 			kw_list(input, &[K::Normal, K::Reverse, K::Alternate, K::AlternateReverse])
 		},
 		P::AnimationFillMode => kw_list(input, &[K::None, K::Forwards, K::Backwards, K::Both]),
 		P::AnimationPlayState => kw_list(input, &[K::Running, K::Paused]),
-		P::AnimationTimeline => input
-			.parse_comma_separated(timeline)
-			.map(|list| Value::Timelines(list.into())),
-		P::AnimationRange => input
-			.parse_comma_separated(animation_range)
-			.map(|list| Value::Ranges(list.into())),
+		P::AnimationTimeline => parse_comma_shared(input, timeline).map(Value::Timelines),
+		P::AnimationRange => parse_comma_shared(input, animation_range).map(Value::Ranges),
 		P::ScrollTimelineName => dashed_idents_or(input, &[K::None]),
 		P::ScrollTimelineAxis => kw_list(input, &[K::Block, K::Inline, K::X, K::Y]),
 		P::TimelineScope => dashed_idents_or(input, &[K::None, K::All]),
@@ -2351,24 +2524,24 @@ pub fn longhand_value<'i>(property: Property, input: &mut Parser<'i>) -> ResultA
 // Shorthands
 // ---------------------------------------------------------------------------
 
-/// An expanded shorthand.
-pub type Expanded = Vec<(Property, Value)>;
-
 /// Parses 1–4 box-side values in CSS order (top, right, bottom, left).
 fn sides<'i, T: Clone>(
 	input: &mut Parser<'i>,
 	mut one: impl FnMut(&mut Parser<'i>) -> ResultAt<'i, T>,
 ) -> ResultAt<'i, [T; 4]> {
 	let first = one(input)?;
-	let mut rest = Vec::with_capacity(3);
-	while rest.len() < 3 {
-		match input.try_parse(&mut one) {
-			Ok(v) => rest.push(v),
-			Err(_) => break,
-		}
-	}
-	let mut rest = rest.into_iter();
-	let (a, b, c, d) = match (rest.next(), rest.next(), rest.next()) {
+	let second = input.try_parse(&mut one).ok();
+	let third = if second.is_some() {
+		input.try_parse(&mut one).ok()
+	} else {
+		None
+	};
+	let fourth = if third.is_some() {
+		input.try_parse(&mut one).ok()
+	} else {
+		None
+	};
+	let (a, b, c, d) = match (second, third, fourth) {
 		(None, ..) => (first.clone(), first.clone(), first.clone(), first),
 		(Some(r), None, _) => (first.clone(), r.clone(), first, r),
 		(Some(r), Some(b), None) => (first, r.clone(), b, r),
@@ -2378,10 +2551,17 @@ fn sides<'i, T: Clone>(
 }
 
 /// Expands a four-sides shorthand using the longhand grammar of the first side.
-fn four_sides<'i>(shorthand: Property, input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn four_sides<'i>(
+	shorthand: Property,
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let longs = shorthand.longhands();
 	let values = sides(input, |i| longhand(longs[0], i))?;
-	Ok(longs.iter().copied().zip(values).collect())
+	for (&p, v) in longs.iter().zip(values) {
+		emit(p, v);
+	}
+	Ok(())
 }
 
 /// Parses `width || style || color` for borders and outlines.
@@ -2442,7 +2622,10 @@ fn corner_radii<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, [(Length, 
 }
 
 /// Expands `border-radius` (`h{1,4} [/ v{1,4}]`).
-fn border_radius<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn border_radius<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let radii = corner_radii(input, 96.0)?;
 	let corners = [
 		Property::BorderTopLeftRadius,
@@ -2450,11 +2633,10 @@ fn border_radius<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		Property::BorderBottomRightRadius,
 		Property::BorderBottomLeftRadius,
 	];
-	Ok(corners
-		.into_iter()
-		.zip(radii)
-		.map(|(p, (h, v))| (p, Value::Radius(h, v)))
-		.collect())
+	for (p, (h, v)) in corners.into_iter().zip(radii) {
+		emit(p, Value::Radius(h, v));
+	}
+	Ok(())
 }
 
 /// Background or mask layer components.
@@ -2485,7 +2667,8 @@ fn layer<'i>(input: &mut Parser<'i>, mask: bool) -> ResultAt<'i, Layer> {
 	let mut position = None;
 	let mut size = None;
 	let mut repeat = None;
-	let mut boxes: Vec<K> = Vec::new();
+	let mut boxes: [Option<K>; 2] = [None, None];
+	let mut box_count = 0usize;
 	let mut composite = None;
 	let mut mode = None;
 	let mut color = None;
@@ -2513,10 +2696,11 @@ fn layer<'i>(input: &mut Parser<'i>, mask: bool) -> ResultAt<'i, Layer> {
 			repeat = Some(r);
 			continue;
 		}
-		if boxes.len() < 2
+		if box_count < 2
 			&& let Ok(b) = input.try_parse(|i| values::keyword(i, clip_boxes))
 		{
-			boxes.push(b);
+			boxes[box_count] = Some(b);
+			box_count += 1;
 			continue;
 		}
 		if mask {
@@ -2550,10 +2734,10 @@ fn layer<'i>(input: &mut Parser<'i>, mask: bool) -> ResultAt<'i, Layer> {
 		let token = input.next()?.clone();
 		return unexpected(token);
 	}
-	let (origin, clip) = match boxes.as_slice() {
-		[] => (None, None),
-		[b] => (Some(*b), Some(*b)),
-		[o, c, ..] => (Some(*o), Some(*c)),
+	let (origin, clip) = match boxes {
+		[None, _] => (None, None),
+		[Some(b), None] => (Some(b), Some(b)),
+		[Some(o), Some(c)] => (Some(o), Some(c)),
 	};
 	if origin == Some(K::Text) || origin == Some(K::NoClip) {
 		return reject!("error.invalid_origin_box");
@@ -2573,30 +2757,63 @@ fn layer<'i>(input: &mut Parser<'i>, mask: bool) -> ResultAt<'i, Layer> {
 
 /// Parses a `background-attachment` keyword (accepted and dropped).
 fn attachment_keyword<'i>(input: &mut Parser<'i>) -> ResultAt<'i, ()> {
-	let name = values::ident_lower(input)?;
-	if matches!(name.as_str(), "scroll" | "fixed" | "local") {
+	let name = input.expect_ident_cloned()?;
+	let mut buf = [0u8; 64];
+	if matches!(crate::ascii_lower(&name, &mut buf), Some("scroll" | "fixed" | "local")) {
 		Ok(())
 	} else {
-		reject!("error.unexpected_in_background", name = name)
+		reject!("error.unexpected_in_background", name = Text::Lowercase(name))
 	}
 }
 
 /// Expands `background` or `mask` layers.
-fn layers<'i>(input: &mut Parser<'i>, mask: bool) -> ResultAt<'i, Expanded> {
-	let layers = input.parse_comma_separated(|i| layer(i, mask))?;
+fn layers<'i>(
+	input: &mut Parser<'i>,
+	mask: bool,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
+	let mut layers = parse_comma_small::<Layer, 2>(input, |i| layer(i, mask))?;
+	let default_origin = if mask { K::BorderBox } else { K::PaddingBox };
+	if layers.len() == 1 {
+		let l = layers.pop().expect("single layer");
+		let images = shared_image(l.image);
+		let positions = shared_position(l.position);
+		let sizes = shared_size(l.size);
+		let repeats = shared_repeat(l.repeat);
+		let origins = shared_keyword(l.origin.unwrap_or(default_origin));
+		let clips = shared_keyword(l.clip.unwrap_or(K::BorderBox));
+		if mask {
+			emit(Property::MaskImage, Value::Images(images));
+			emit(Property::MaskPosition, Value::Positions(positions));
+			emit(Property::MaskSize, Value::Sizes(sizes));
+			emit(Property::MaskRepeat, Value::Repeats(repeats));
+			emit(Property::MaskOrigin, Value::Keywords(origins));
+			emit(Property::MaskClip, Value::Keywords(clips));
+			emit(Property::MaskComposite, Value::Keywords(shared_keyword(l.composite)));
+			emit(Property::MaskMode, Value::Keywords(shared_keyword(l.mode)));
+		} else {
+			emit(Property::BackgroundColor, l.color.unwrap_or(Value::Color(Rgba::TRANSPARENT)));
+			emit(Property::BackgroundImage, Value::Images(images));
+			emit(Property::BackgroundPosition, Value::Positions(positions));
+			emit(Property::BackgroundSize, Value::Sizes(sizes));
+			emit(Property::BackgroundRepeat, Value::Repeats(repeats));
+			emit(Property::BackgroundOrigin, Value::Keywords(origins));
+			emit(Property::BackgroundClip, Value::Keywords(clips));
+		}
+		return Ok(());
+	}
 	let last = layers.len() - 1;
 	if layers.iter().take(last).any(|l| l.color.is_some()) {
 		return reject!("error.only_the_final_background_layer_may_have_a");
 	}
-	let default_origin = if mask { K::BorderBox } else { K::PaddingBox };
-	let mut images = Vec::with_capacity(layers.len());
-	let mut positions = Vec::with_capacity(layers.len());
-	let mut sizes = Vec::with_capacity(layers.len());
-	let mut repeats = Vec::with_capacity(layers.len());
-	let mut origins = Vec::with_capacity(layers.len());
-	let mut clips = Vec::with_capacity(layers.len());
-	let mut composites = Vec::with_capacity(layers.len());
-	let mut modes = Vec::with_capacity(layers.len());
+	let mut images = SmallVec::<[Image; 4]>::new();
+	let mut positions = SmallVec::<[Position; 4]>::new();
+	let mut sizes = SmallVec::<[BgSize; 4]>::new();
+	let mut repeats = SmallVec::<[BgRepeat; 4]>::new();
+	let mut origins = SmallVec::<[K; 4]>::new();
+	let mut clips = SmallVec::<[K; 4]>::new();
+	let mut composites = SmallVec::<[K; 4]>::new();
+	let mut modes = SmallVec::<[K; 4]>::new();
 	let mut color = Value::Color(Rgba::TRANSPARENT);
 	for l in layers {
 		images.push(l.image);
@@ -2605,34 +2822,35 @@ fn layers<'i>(input: &mut Parser<'i>, mask: bool) -> ResultAt<'i, Expanded> {
 		repeats.push(l.repeat);
 		origins.push(l.origin.unwrap_or(default_origin));
 		clips.push(l.clip.unwrap_or(K::BorderBox));
-		composites.push(l.composite);
-		modes.push(l.mode);
-		if let Some(c) = l.color {
+		if mask {
+			composites.push(l.composite);
+			modes.push(l.mode);
+		} else if let Some(c) = l.color {
 			color = c;
 		}
 	}
-	Ok(if mask {
-		vec![
-			(Property::MaskImage, Value::Images(images.into())),
-			(Property::MaskPosition, Value::Positions(positions.into())),
-			(Property::MaskSize, Value::Sizes(sizes.into())),
-			(Property::MaskRepeat, Value::Repeats(repeats.into())),
-			(Property::MaskOrigin, Value::Keywords(origins.into())),
-			(Property::MaskClip, Value::Keywords(clips.into())),
-			(Property::MaskComposite, Value::Keywords(composites.into())),
-			(Property::MaskMode, Value::Keywords(modes.into())),
-		]
+	if mask {
+		emit(Property::MaskImage, Value::Images(CssShared::from(Arc::from_iter(images))));
+		emit(Property::MaskPosition, Value::Positions(CssShared::from(Arc::from_iter(positions))));
+		emit(Property::MaskSize, Value::Sizes(CssShared::from(Arc::from_iter(sizes))));
+		emit(Property::MaskRepeat, Value::Repeats(CssShared::from(Arc::from_iter(repeats))));
+		emit(Property::MaskOrigin, Value::Keywords(CssShared::from(Arc::from_iter(origins))));
+		emit(Property::MaskClip, Value::Keywords(CssShared::from(Arc::from_iter(clips))));
+		emit(Property::MaskComposite, Value::Keywords(CssShared::from(Arc::from_iter(composites))));
+		emit(Property::MaskMode, Value::Keywords(CssShared::from(Arc::from_iter(modes))));
 	} else {
-		vec![
-			(Property::BackgroundColor, color),
-			(Property::BackgroundImage, Value::Images(images.into())),
-			(Property::BackgroundPosition, Value::Positions(positions.into())),
-			(Property::BackgroundSize, Value::Sizes(sizes.into())),
-			(Property::BackgroundRepeat, Value::Repeats(repeats.into())),
-			(Property::BackgroundOrigin, Value::Keywords(origins.into())),
-			(Property::BackgroundClip, Value::Keywords(clips.into())),
-		]
-	})
+		emit(Property::BackgroundColor, color);
+		emit(Property::BackgroundImage, Value::Images(CssShared::from(Arc::from_iter(images))));
+		emit(
+			Property::BackgroundPosition,
+			Value::Positions(CssShared::from(Arc::from_iter(positions))),
+		);
+		emit(Property::BackgroundSize, Value::Sizes(CssShared::from(Arc::from_iter(sizes))));
+		emit(Property::BackgroundRepeat, Value::Repeats(CssShared::from(Arc::from_iter(repeats))));
+		emit(Property::BackgroundOrigin, Value::Keywords(CssShared::from(Arc::from_iter(origins))));
+		emit(Property::BackgroundClip, Value::Keywords(CssShared::from(Arc::from_iter(clips))));
+	}
+	Ok(())
 }
 
 /// Adds an explicit ligature operand. A group can only occur once.
@@ -2667,10 +2885,13 @@ fn font_variant_ligatures<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 }
 
 /// Expands the supported ligature, caps, numeric and emoji variants.
-fn font_variant<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn font_variant<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let mut caps = K::Normal;
 	let mut emoji = K::Normal;
-	let mut numeric = Vec::new();
+	let mut numeric = SmallVec::<[K; 4]>::new();
 	let ligatures = if let Ok(value) = input.try_parse(|i| kw(i, &[K::Normal, K::None])) {
 		value
 	} else {
@@ -2711,19 +2932,18 @@ fn font_variant<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 	let numeric = if numeric.is_empty() {
 		Value::Keyword(K::Normal)
 	} else {
-		Value::Keywords(numeric.into())
+		Value::Keywords(CssShared::from(Arc::from_iter(numeric)))
 	};
-	Ok(vec![
-		(Property::FontVariantLigatures, ligatures),
-		(Property::FontVariantCaps, Value::Keyword(caps)),
-		(Property::FontVariantNumeric, numeric),
-		(Property::FontVariantEmoji, Value::Keyword(emoji)),
-	])
+	emit(Property::FontVariantLigatures, ligatures);
+	emit(Property::FontVariantCaps, Value::Keyword(caps));
+	emit(Property::FontVariantNumeric, numeric);
+	emit(Property::FontVariantEmoji, Value::Keyword(emoji));
+	Ok(())
 }
 
 /// Expands `font` (`[style || variant || weight || stretch] size[/line-height]
 /// family`).
-fn font<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn font<'i>(input: &mut Parser<'i>, emit: &mut impl FnMut(Property, Value)) -> ResultAt<'i, ()> {
 	let mut style = None;
 	let mut weight = None;
 	let mut caps = None;
@@ -2768,38 +2988,37 @@ fn font<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 	} else {
 		Value::Keyword(K::Normal)
 	};
-	let families = values::font_families(input).map(|list| Value::FontFamilies(list.into()))?;
-	Ok(vec![
-		(Property::FontStyle, style.unwrap_or(Value::Keyword(K::Normal))),
-		(Property::FontVariantLigatures, Value::Keyword(K::Normal)),
-		(Property::FontVariantCaps, caps.unwrap_or(Value::Keyword(K::Normal))),
-		(Property::FontVariantNumeric, Value::Keyword(K::Normal)),
-		(Property::FontVariantEmoji, Value::Keyword(K::Normal)),
-		(Property::FontStretch, stretch.unwrap_or(Value::Keyword(K::Normal))),
-		(Property::FontVariationSettings, Value::Keyword(K::Normal)),
-		(Property::FontOpticalSizing, Value::Keyword(K::Auto)),
-		(Property::FontKerning, Value::Keyword(K::Auto)),
-		(Property::FontWeight, weight.unwrap_or(Value::Number(400.0))),
-		(Property::FontSize, size),
-		(Property::LineHeight, line_height),
-		(Property::FontFamily, families),
-	])
+	let families = parse_comma_shared(input, values::font_family).map(Value::FontFamilies)?;
+	emit(Property::FontStyle, style.unwrap_or(Value::Keyword(K::Normal)));
+	emit(Property::FontVariantLigatures, Value::Keyword(K::Normal));
+	emit(Property::FontVariantCaps, caps.unwrap_or(Value::Keyword(K::Normal)));
+	emit(Property::FontVariantNumeric, Value::Keyword(K::Normal));
+	emit(Property::FontVariantEmoji, Value::Keyword(K::Normal));
+	emit(Property::FontStretch, stretch.unwrap_or(Value::Keyword(K::Normal)));
+	emit(Property::FontVariationSettings, Value::Keyword(K::Normal));
+	emit(Property::FontOpticalSizing, Value::Keyword(K::Auto));
+	emit(Property::FontKerning, Value::Keyword(K::Auto));
+	emit(Property::FontWeight, weight.unwrap_or(Value::Number(400.0)));
+	emit(Property::FontSize, size);
+	emit(Property::LineHeight, line_height);
+	emit(Property::FontFamily, families);
+	Ok(())
 }
 
 /// Expands `flex`.
-fn flex<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
-	let out = |g: f32, s: f32, b: Value| {
-		vec![
-			(Property::FlexGrow, Value::Number(g)),
-			(Property::FlexShrink, Value::Number(s)),
-			(Property::FlexBasis, b),
-		]
+fn flex<'i>(input: &mut Parser<'i>, emit: &mut impl FnMut(Property, Value)) -> ResultAt<'i, ()> {
+	let mut out = |g: f32, s: f32, b: Value| {
+		emit(Property::FlexGrow, Value::Number(g));
+		emit(Property::FlexShrink, Value::Number(s));
+		emit(Property::FlexBasis, b);
 	};
 	if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
-		return Ok(out(0.0, 0.0, Value::Keyword(K::Auto)));
+		out(0.0, 0.0, Value::Keyword(K::Auto));
+		return Ok(());
 	}
 	if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
-		return Ok(out(1.0, 1.0, Value::Keyword(K::Auto)));
+		out(1.0, 1.0, Value::Keyword(K::Auto));
+		return Ok(());
 	}
 	let mut grow = None;
 	let mut shrink = None;
@@ -2823,15 +3042,20 @@ fn flex<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 	if grow.is_none() && basis.is_none() {
 		return reject!("error.expected_flex_factors_or_a_basis");
 	}
-	Ok(out(
+	out(
 		grow.unwrap_or(1.0),
 		shrink.unwrap_or(1.0),
 		basis.unwrap_or(Value::Length(Length::Percent(0.0))),
-	))
+	);
+	Ok(())
 }
 
 /// Expands a two-value `a [b]` shorthand where `b` defaults to `a`.
-fn pair<'i>(shorthand: Property, input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn pair<'i>(
+	shorthand: Property,
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let longs = shorthand.longhands();
 	let a = longhand(longs[0], input)?;
 	let b = if input.is_exhausted() {
@@ -2839,7 +3063,9 @@ fn pair<'i>(shorthand: Property, input: &mut Parser<'i>) -> ResultAt<'i, Expande
 	} else {
 		longhand(longs[1], input)?
 	};
-	Ok(vec![(longs[0], a), (longs[1], b)])
+	emit(longs[0], a);
+	emit(longs[1], b);
+	Ok(())
 }
 
 /// Parses one `contain-intrinsic-width`/`-height` value: `none`, a
@@ -2866,18 +3092,26 @@ fn intrinsic<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 
 /// Expands `contain-intrinsic-size`: one value for both axes, or the width
 /// then the height.
-fn intrinsic_pair<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn intrinsic_pair<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let width = intrinsic(input)?;
 	let height = if input.is_exhausted() {
 		width.clone()
 	} else {
 		intrinsic(input)?
 	};
-	Ok(vec![(Property::ContainIntrinsicWidth, width), (Property::ContainIntrinsicHeight, height)])
+	emit(Property::ContainIntrinsicWidth, width);
+	emit(Property::ContainIntrinsicHeight, height);
+	Ok(())
 }
 
 /// Expands `flex-flow`.
-fn flex_flow<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn flex_flow<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let mut direction = None;
 	let mut wrap = None;
 	for _ in 0..2 {
@@ -2898,10 +3132,9 @@ fn flex_flow<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 	if direction.is_none() && wrap.is_none() {
 		return reject!("error.expected_a_flex_direction_or_wrap");
 	}
-	Ok(vec![
-		(Property::FlexDirection, direction.unwrap_or(Value::Keyword(K::Row))),
-		(Property::FlexWrap, wrap.unwrap_or(Value::Keyword(K::Nowrap))),
-	])
+	emit(Property::FlexDirection, direction.unwrap_or(Value::Keyword(K::Row)));
+	emit(Property::FlexWrap, wrap.unwrap_or(Value::Keyword(K::Nowrap)));
+	Ok(())
 }
 
 /// One parsed `transition` item.
@@ -2940,13 +3173,7 @@ fn transition_item<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TransitionItem> {
 			continue;
 		}
 		if property.is_none() {
-			let name = values::ident_lower(input)?;
-			property = Some(match name.as_str() {
-				"all" => TransitionTarget::All,
-				"none" => TransitionTarget::None,
-				_ => Property::from_name(&name)
-					.map_or(TransitionTarget::Unknown(name.into()), TransitionTarget::Property),
-			});
+			property = Some(transition_target(input)?);
 			continue;
 		}
 		let token = input.next()?.clone();
@@ -2955,30 +3182,49 @@ fn transition_item<'i>(input: &mut Parser<'i>) -> ResultAt<'i, TransitionItem> {
 	Ok(TransitionItem {
 		property: property.unwrap_or(TransitionTarget::All),
 		duration: duration.unwrap_or(0.0),
-		timing:   timing.unwrap_or(crate::TimingFunction::EASE),
+		timing:   timing.unwrap_or(TimingFunction::EASE),
 		delay:    delay.unwrap_or(0.0),
 	})
 }
 
 /// Expands `transition`.
-fn transition<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
-	let items = input.parse_comma_separated(transition_item)?;
-	let mut properties = Vec::with_capacity(items.len());
-	let mut durations = Vec::with_capacity(items.len());
-	let mut timings = Vec::with_capacity(items.len());
-	let mut delays = Vec::with_capacity(items.len());
+fn transition<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
+	let mut items = parse_comma_small::<TransitionItem, 4>(input, transition_item)?;
+	if items.len() == 1 {
+		let item = items.pop().expect("single transition item");
+		emit(
+			Property::TransitionProperty,
+			Value::TransitionProperties(shared_transition_target(item.property)),
+		);
+		emit(Property::TransitionDuration, Value::Times(shared_time(item.duration)));
+		emit(Property::TransitionTimingFunction, Value::Timings(shared_timing(item.timing)));
+		emit(Property::TransitionDelay, Value::Times(shared_time(item.delay)));
+		return Ok(());
+	}
+	let mut properties = SmallVec::<[TransitionTarget; 4]>::new();
+	let mut durations = SmallVec::<[f32; 4]>::new();
+	let mut timings = SmallVec::<[TimingFunction; 4]>::new();
+	let mut delays = SmallVec::<[f32; 4]>::new();
 	for item in items {
 		properties.push(item.property);
 		durations.push(item.duration);
 		timings.push(item.timing);
 		delays.push(item.delay);
 	}
-	Ok(vec![
-		(Property::TransitionProperty, Value::TransitionProperties(properties.into())),
-		(Property::TransitionDuration, Value::Times(durations.into())),
-		(Property::TransitionTimingFunction, Value::Timings(timings.into())),
-		(Property::TransitionDelay, Value::Times(delays.into())),
-	])
+	emit(
+		Property::TransitionProperty,
+		Value::TransitionProperties(CssShared::from(Arc::from_iter(properties))),
+	);
+	emit(Property::TransitionDuration, Value::Times(CssShared::from(Arc::from_iter(durations))));
+	emit(
+		Property::TransitionTimingFunction,
+		Value::Timings(CssShared::from(Arc::from_iter(timings))),
+	);
+	emit(Property::TransitionDelay, Value::Times(CssShared::from(Arc::from_iter(delays))));
+	Ok(())
 }
 
 /// One parsed `animation` item.
@@ -3031,8 +3277,8 @@ fn animation_item<'i>(input: &mut Parser<'i>) -> ResultAt<'i, AnimationItem> {
 			continue;
 		}
 		let token = input.next()?.clone();
-		let name = match &token {
-			Token::Ident(n) => n.to_ascii_lowercase(),
+		let ident = match &token {
+			Token::Ident(n) => n,
 			Token::QuotedString(s) if !item.has_name => {
 				item.name = Some(s.as_ref().into());
 				item.has_name = true;
@@ -3040,7 +3286,7 @@ fn animation_item<'i>(input: &mut Parser<'i>) -> ResultAt<'i, AnimationItem> {
 			},
 			_ => return unexpected(token),
 		};
-		let keyword = K::from_name(&name);
+		let keyword = K::from_name(ident);
 		match keyword {
 			Some(K::None) if !item.has_name => item.has_name = true,
 			Some(K::None) if item.fill.is_none() => item.fill = Some(K::None),
@@ -3059,47 +3305,97 @@ fn animation_item<'i>(input: &mut Parser<'i>) -> ResultAt<'i, AnimationItem> {
 					item.name = Some(n.as_ref().into());
 				}
 			},
-			_ => return reject!("error.unexpected_in_animation", name = name),
+			_ => {
+				let Token::Ident(n) = token else {
+					unreachable!()
+				};
+				return reject!("error.unexpected_in_animation", name = Text::Lowercase(n));
+			},
 		}
 	}
 	Ok(item)
 }
 
 /// Expands `animation`.
-fn animation<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
-	let items = input.parse_comma_separated(animation_item)?;
-	let mut names = Vec::with_capacity(items.len());
-	let mut durations = Vec::with_capacity(items.len());
-	let mut timings = Vec::with_capacity(items.len());
-	let mut delays = Vec::with_capacity(items.len());
-	let mut counts = Vec::with_capacity(items.len());
-	let mut directions = Vec::with_capacity(items.len());
-	let mut fills = Vec::with_capacity(items.len());
-	let mut states = Vec::with_capacity(items.len());
+fn animation<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
+	let mut items = parse_comma_small::<AnimationItem, 2>(input, animation_item)?;
+	if items.len() == 1 {
+		let item = items.pop().expect("single animation item");
+		let names = match item.name {
+			None => CssShared::Static(DEFAULT_ANIMATION_NONE),
+			Some(name) => CssShared::from(Arc::from([Some(name)])),
+		};
+		let count = item.count.unwrap_or(1.0);
+		let counts = if count.to_bits() == 1.0_f32.to_bits() {
+			CssShared::Static(DEFAULT_ONE_COUNTS)
+		} else {
+			CssShared::from(Arc::from([count]))
+		};
+		emit(Property::AnimationName, Value::AnimationNames(names));
+		emit(Property::AnimationDuration, Value::Times(shared_time(item.duration.unwrap_or(0.0))));
+		emit(
+			Property::AnimationTimingFunction,
+			Value::Timings(shared_timing(item.timing.unwrap_or(TimingFunction::EASE))),
+		);
+		emit(Property::AnimationDelay, Value::Times(shared_time(item.delay.unwrap_or(0.0))));
+		emit(Property::AnimationIterationCount, Value::IterationCounts(counts));
+		emit(
+			Property::AnimationDirection,
+			Value::Keywords(shared_keyword(item.direction.unwrap_or(K::Normal))),
+		);
+		emit(
+			Property::AnimationFillMode,
+			Value::Keywords(shared_keyword(item.fill.unwrap_or(K::None))),
+		);
+		emit(
+			Property::AnimationPlayState,
+			Value::Keywords(shared_keyword(item.state.unwrap_or(K::Running))),
+		);
+		return Ok(());
+	}
+	let mut names = SmallVec::<[Option<CssText>; 4]>::new();
+	let mut durations = SmallVec::<[f32; 4]>::new();
+	let mut timings = SmallVec::<[TimingFunction; 4]>::new();
+	let mut delays = SmallVec::<[f32; 4]>::new();
+	let mut counts = SmallVec::<[f32; 4]>::new();
+	let mut directions = SmallVec::<[K; 4]>::new();
+	let mut fills = SmallVec::<[K; 4]>::new();
+	let mut states = SmallVec::<[K; 4]>::new();
 	for item in items {
 		names.push(item.name);
 		durations.push(item.duration.unwrap_or(0.0));
-		timings.push(item.timing.unwrap_or(crate::TimingFunction::EASE));
+		timings.push(item.timing.unwrap_or(TimingFunction::EASE));
 		delays.push(item.delay.unwrap_or(0.0));
 		counts.push(item.count.unwrap_or(1.0));
 		directions.push(item.direction.unwrap_or(K::Normal));
 		fills.push(item.fill.unwrap_or(K::None));
 		states.push(item.state.unwrap_or(K::Running));
 	}
-	Ok(vec![
-		(Property::AnimationName, Value::AnimationNames(names.into())),
-		(Property::AnimationDuration, Value::Times(durations.into())),
-		(Property::AnimationTimingFunction, Value::Timings(timings.into())),
-		(Property::AnimationDelay, Value::Times(delays.into())),
-		(Property::AnimationIterationCount, Value::IterationCounts(counts.into())),
-		(Property::AnimationDirection, Value::Keywords(directions.into())),
-		(Property::AnimationFillMode, Value::Keywords(fills.into())),
-		(Property::AnimationPlayState, Value::Keywords(states.into())),
-	])
+	emit(Property::AnimationName, Value::AnimationNames(CssShared::from(Arc::from_iter(names))));
+	emit(Property::AnimationDuration, Value::Times(CssShared::from(Arc::from_iter(durations))));
+	emit(
+		Property::AnimationTimingFunction,
+		Value::Timings(CssShared::from(Arc::from_iter(timings))),
+	);
+	emit(Property::AnimationDelay, Value::Times(CssShared::from(Arc::from_iter(delays))));
+	emit(
+		Property::AnimationIterationCount,
+		Value::IterationCounts(CssShared::from(Arc::from_iter(counts))),
+	);
+	emit(Property::AnimationDirection, Value::Keywords(CssShared::from(Arc::from_iter(directions))));
+	emit(Property::AnimationFillMode, Value::Keywords(CssShared::from(Arc::from_iter(fills))));
+	emit(Property::AnimationPlayState, Value::Keywords(CssShared::from(Arc::from_iter(states))));
+	Ok(())
 }
 
 /// Expands `text-decoration` (`line || style || color`).
-fn text_decoration<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn text_decoration<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let mut line = None;
 	let mut style = None;
 	let mut color = None;
@@ -3127,16 +3423,18 @@ fn text_decoration<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 	if line.is_none() && style.is_none() && color.is_none() {
 		return reject!("error.expected_a_text_decoration");
 	}
-	Ok(vec![
-		(Property::TextDecorationLine, line.unwrap_or(Value::Keyword(K::None))),
-		(Property::TextDecorationStyle, style.unwrap_or(Value::Keyword(K::Solid))),
-		(Property::TextDecorationColor, color.unwrap_or(Value::Keyword(K::CurrentColor))),
-	])
+	emit(Property::TextDecorationLine, line.unwrap_or(Value::Keyword(K::None)));
+	emit(Property::TextDecorationStyle, style.unwrap_or(Value::Keyword(K::Solid)));
+	emit(Property::TextDecorationColor, color.unwrap_or(Value::Keyword(K::CurrentColor)));
+	Ok(())
 }
 
 /// Expands `list-style` (`type || position || image`; a lone `none` sets type
 /// and image).
-fn list_style<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn list_style<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let mut nones = 0;
 	let mut ty = None;
 	let mut position = None;
@@ -3155,7 +3453,7 @@ fn list_style<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		if image.is_none()
 			&& let Ok(i) = input.try_parse(values::image)
 		{
-			image = Some(Value::Images([i].into()));
+			image = Some(Value::Images(shared_image(i)));
 			continue;
 		}
 		if ty.is_none() {
@@ -3166,25 +3464,29 @@ fn list_style<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		return unexpected(token);
 	}
 	let ty = ty.unwrap_or(Value::Keyword(if nones > 0 { K::None } else { K::Disc }));
-	Ok(vec![
-		(Property::ListStyleType, ty),
-		(Property::ListStylePosition, position.unwrap_or(Value::Keyword(K::Outside))),
-		(Property::ListStyleImage, image.unwrap_or_else(|| Value::Images([Image::None].into()))),
-	])
+	emit(Property::ListStyleType, ty);
+	emit(Property::ListStylePosition, position.unwrap_or(Value::Keyword(K::Outside)));
+	emit(
+		Property::ListStyleImage,
+		image.unwrap_or(Value::Images(CssShared::Static(DEFAULT_IMAGES))),
+	);
+	Ok(())
 }
 
 /// Expands `text-box` (`normal | <'text-box-trim'> || <'text-box-edge'>`,
 /// css-inline-3 §6.1): `normal` is `none auto`; an edge alone trims both
 /// sides, a trim alone keeps the edge `auto`.
-fn text_box<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn text_box<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	if input
 		.try_parse(|i| i.expect_ident_matching("normal"))
 		.is_ok()
 	{
-		return Ok(vec![
-			(Property::TextBoxTrim, Value::Keyword(K::None)),
-			(Property::TextBoxEdge, Value::Keyword(K::Auto)),
-		]);
+		emit(Property::TextBoxTrim, Value::Keyword(K::None));
+		emit(Property::TextBoxEdge, Value::Keyword(K::Auto));
+		return Ok(());
 	}
 	let (mut trim, mut edge) = (None, None);
 	while !input.is_exhausted() {
@@ -3206,24 +3508,27 @@ fn text_box<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 	if trim.is_none() && edge.is_none() {
 		return reject!("error.expected_a_keyword");
 	}
-	Ok(vec![
-		(Property::TextBoxTrim, trim.unwrap_or(Value::Keyword(K::TrimBoth))),
-		(Property::TextBoxEdge, edge.unwrap_or(Value::Keyword(K::Auto))),
-	])
+	emit(Property::TextBoxTrim, trim.unwrap_or(Value::Keyword(K::TrimBoth)));
+	emit(Property::TextBoxEdge, edge.unwrap_or(Value::Keyword(K::Auto)));
+	Ok(())
 }
 
 /// Expands `grid-template` (`none` or `rows / columns`).
-fn grid_template<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn grid_template<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
-		return Ok(vec![
-			(Property::GridTemplateRows, Value::Keyword(K::None)),
-			(Property::GridTemplateColumns, Value::Keyword(K::None)),
-		]);
+		emit(Property::GridTemplateRows, Value::Keyword(K::None));
+		emit(Property::GridTemplateColumns, Value::Keyword(K::None));
+		return Ok(());
 	}
 	let rows = values::track_list(input).map(Value::GridTracks)?;
 	input.expect_delim('/')?;
 	let columns = grid_tracks(input)?;
-	Ok(vec![(Property::GridTemplateRows, rows), (Property::GridTemplateColumns, columns)])
+	emit(Property::GridTemplateRows, rows);
+	emit(Property::GridTemplateColumns, columns);
+	Ok(())
 }
 
 /// Parses `<track-size>+` (`grid-auto-rows` / `-columns`), stopping before a
@@ -3274,10 +3579,15 @@ fn grid_auto_flow<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 fn auto_flow_keyword<'i>(input: &mut Parser<'i>) -> ResultAt<'i, bool> {
 	let (mut flow, mut dense) = (false, false);
 	loop {
-		let found = input.try_parse(|i| match values::ident_lower(i)?.as_str() {
-			"auto-flow" if !flow => Ok(true),
-			"dense" if !dense => Ok(false),
-			_ => reject!("error.expected_auto_flow_or_dense"),
+		let found = input.try_parse(|i| -> ResultAt<'i, bool> {
+			let name = i.expect_ident()?;
+			if !flow && name.eq_ignore_ascii_case("auto-flow") {
+				Ok(true)
+			} else if !dense && name.eq_ignore_ascii_case("dense") {
+				Ok(false)
+			} else {
+				reject!("error.expected_auto_flow_or_dense")
+			}
 		});
 		match found {
 			Ok(true) => flow = true,
@@ -3296,17 +3606,17 @@ fn auto_flow_keyword<'i>(input: &mut Parser<'i>) -> ResultAt<'i, bool> {
 /// `auto-flow && dense? <auto-rows>? / <columns>`. Every longhand it does not
 /// set resets to its initial value, as in Chrome (which leaves the gaps
 /// alone: fixture `grid-shorthand.html`). Named areas are not supported.
-fn grid<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn grid<'i>(input: &mut Parser<'i>, emit: &mut impl FnMut(Property, Value)) -> ResultAt<'i, ()> {
 	let none = || Value::Keyword(K::None);
-	let auto = || Value::GridTracks(vec![TrackSize::Auto].into());
-	let expanded = |rows, columns, flow, auto_rows, auto_columns| {
-		vec![
-			(Property::GridTemplateRows, rows),
-			(Property::GridTemplateColumns, columns),
-			(Property::GridAutoFlow, flow),
-			(Property::GridAutoRows, auto_rows),
-			(Property::GridAutoColumns, auto_columns),
-		]
+	let auto = || {
+		Value::GridTracks(TrackList { tracks: CssList::Static(DEFAULT_AUTO_TRACKS), repeat: None })
+	};
+	let mut expanded = |rows, columns, flow, auto_rows, auto_columns| {
+		emit(Property::GridTemplateRows, rows);
+		emit(Property::GridTemplateColumns, columns);
+		emit(Property::GridAutoFlow, flow);
+		emit(Property::GridAutoRows, auto_rows);
+		emit(Property::GridAutoColumns, auto_columns);
 	};
 	if input
 		.try_parse(|i| -> ResultAt<'i, ()> {
@@ -3315,7 +3625,8 @@ fn grid<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		})
 		.is_ok()
 	{
-		return Ok(expanded(none(), none(), Value::Keyword(K::Row), auto(), auto()));
+		expanded(none(), none(), Value::Keyword(K::Row), auto(), auto());
+		return Ok(());
 	}
 	if let Ok(dense) = input.try_parse(auto_flow_keyword) {
 		let auto_rows = input
@@ -3324,7 +3635,8 @@ fn grid<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		input.expect_delim('/')?;
 		let columns = grid_tracks(input)?;
 		let flow = Value::Keyword(if dense { K::Dense } else { K::Row });
-		return Ok(expanded(none(), columns, flow, auto_rows, auto()));
+		expanded(none(), columns, flow, auto_rows, auto());
+		return Ok(());
 	}
 	let rows = grid_tracks(input)?;
 	input.expect_delim('/')?;
@@ -3339,14 +3651,19 @@ fn grid<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		} else {
 			Value::Keyword(K::Column)
 		};
-		return Ok(expanded(rows, none(), flow, auto(), auto_columns));
+		expanded(rows, none(), flow, auto(), auto_columns);
+		return Ok(());
 	}
 	let columns = grid_tracks(input)?;
-	Ok(expanded(rows, columns, Value::Keyword(K::Row), auto(), auto()))
+	expanded(rows, columns, Value::Keyword(K::Row), auto(), auto());
+	Ok(())
 }
 
 /// Expands the unordered width and color of `-webkit-text-stroke`.
-fn text_stroke<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn text_stroke<'i>(
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let (width, color) = if let Ok(width) = input.try_parse(text_stroke_width) {
 		let color = if input.is_exhausted() {
 			Value::Keyword(K::CurrentColor)
@@ -3363,37 +3680,38 @@ fn text_stroke<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
 		};
 		(width, color)
 	};
-	Ok(vec![
-		(Property::WebkitTextStrokeWidth, Value::Length(width)),
-		(Property::WebkitTextStrokeColor, color),
-	])
+	emit(Property::WebkitTextStrokeWidth, Value::Length(width));
+	emit(Property::WebkitTextStrokeColor, color);
+	Ok(())
 }
 
 /// Expands `outline`.
-fn outline<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn outline<'i>(input: &mut Parser<'i>, emit: &mut impl FnMut(Property, Value)) -> ResultAt<'i, ()> {
 	let (width, style, color) = line(input)?;
-	Ok(vec![
-		(Property::OutlineWidth, Value::Length(width)),
-		(Property::OutlineStyle, style),
-		(Property::OutlineColor, color),
-	])
+	emit(Property::OutlineWidth, Value::Length(width));
+	emit(Property::OutlineStyle, style);
+	emit(Property::OutlineColor, color);
+	Ok(())
 }
 
 /// Expands one border side or all sides.
-fn border<'i>(shorthand: Property, input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+fn border<'i>(
+	shorthand: Property,
+	input: &mut Parser<'i>,
+	emit: &mut impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	let (width, style, color) = line(input)?;
 	let longs = shorthand.longhands();
 	let per_side = longs.len() / 3;
-	let mut out = Vec::with_capacity(longs.len());
 	for (index, &p) in longs.iter().enumerate() {
 		let v = match index / per_side {
 			0 => Value::Length(width.clone()),
 			1 => style.clone(),
 			_ => color.clone(),
 		};
-		out.push((p, v));
+		emit(p, v);
 	}
-	Ok(out)
+	Ok(())
 }
 
 fn container_names<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
@@ -3426,14 +3744,18 @@ fn container_names<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Value> {
 	Ok(Value::Idents(names.into()))
 }
 
-/// Expands a shorthand's value (CSS-wide keywords apply to every longhand).
-pub fn shorthand_value<'i>(shorthand: Property, input: &mut Parser<'i>) -> ResultAt<'i, Expanded> {
+/// Expands a shorthand's value directly into `emit` (CSS-wide keywords apply
+/// to every longhand).
+pub fn shorthand_value_into<'i>(
+	shorthand: Property,
+	input: &mut Parser<'i>,
+	mut emit: impl FnMut(Property, Value),
+) -> ResultAt<'i, ()> {
 	if let Ok(w) = input.try_parse(|i| i.parse_entirely(css_wide)) {
-		return Ok(shorthand
-			.longhands()
-			.iter()
-			.map(|&p| (p, Value::Wide(w)))
-			.collect());
+		for &p in shorthand.longhands() {
+			emit(p, Value::Wide(w));
+		}
+		return Ok(());
 	}
 	input.parse_entirely(|input| {
 		use Property as P;
@@ -3444,7 +3766,7 @@ pub fn shorthand_value<'i>(shorthand: Property, input: &mut Parser<'i>) -> Resul
 			| P::ScrollPadding
 			| P::BorderWidth
 			| P::BorderStyle
-			| P::BorderColor => four_sides(shorthand, input),
+			| P::BorderColor => four_sides(shorthand, input, &mut emit),
 			P::BorderTop
 			| P::BorderRight
 			| P::BorderBottom
@@ -3455,14 +3777,14 @@ pub fn shorthand_value<'i>(shorthand: Property, input: &mut Parser<'i>) -> Resul
 			| P::BorderBlockStart
 			| P::BorderBlockEnd
 			| P::BorderInline
-			| P::BorderBlock => border(shorthand, input),
-			P::BorderRadius => border_radius(input),
-			P::Background => layers(input, false),
-			P::Mask => layers(input, true),
-			P::Font => font(input),
-			P::FontVariant => font_variant(input),
-			P::Flex => flex(input),
-			P::FlexFlow => flex_flow(input),
+			| P::BorderBlock => border(shorthand, input, &mut emit),
+			P::BorderRadius => border_radius(input, &mut emit),
+			P::Background => layers(input, false, &mut emit),
+			P::Mask => layers(input, true, &mut emit),
+			P::Font => font(input, &mut emit),
+			P::FontVariant => font_variant(input, &mut emit),
+			P::Flex => flex(input, &mut emit),
+			P::FlexFlow => flex_flow(input, &mut emit),
 			P::Gap
 			| P::PlaceItems
 			| P::PlaceContent
@@ -3481,7 +3803,7 @@ pub fn shorthand_value<'i>(shorthand: Property, input: &mut Parser<'i>) -> Resul
 			| P::BorderInlineStyle
 			| P::BorderBlockStyle
 			| P::BorderInlineColor
-			| P::BorderBlockColor => pair(shorthand, input),
+			| P::BorderBlockColor => pair(shorthand, input, &mut emit),
 			P::Container => {
 				let names = container_names(input)?;
 				let kind = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
@@ -3489,26 +3811,27 @@ pub fn shorthand_value<'i>(shorthand: Property, input: &mut Parser<'i>) -> Resul
 				} else {
 					Value::Keyword(K::Normal)
 				};
-				Ok(vec![(P::ContainerName, names), (P::ContainerType, kind)])
+				emit(P::ContainerName, names);
+				emit(P::ContainerType, kind);
+				Ok(())
 			},
-			P::ContainIntrinsicSize => intrinsic_pair(input),
-			P::Transition => transition(input),
-			P::Animation => animation(input),
-			P::TextDecoration => text_decoration(input),
-			P::WebkitTextStroke => text_stroke(input),
-			P::ListStyle => list_style(input),
-			P::GridTemplate => grid_template(input),
-			P::Grid => grid(input),
-			P::Outline => outline(input),
+			P::ContainIntrinsicSize => intrinsic_pair(input, &mut emit),
+			P::Transition => transition(input, &mut emit),
+			P::Animation => animation(input, &mut emit),
+			P::TextDecoration => text_decoration(input, &mut emit),
+			P::WebkitTextStroke => text_stroke(input, &mut emit),
+			P::ListStyle => list_style(input, &mut emit),
+			P::GridTemplate => grid_template(input, &mut emit),
+			P::Grid => grid(input, &mut emit),
+			P::Outline => outline(input, &mut emit),
 			P::Marker => {
 				let value = url_or_none(input)?;
-				Ok(vec![
-					(P::MarkerStart, value.clone()),
-					(P::MarkerMid, value.clone()),
-					(P::MarkerEnd, value),
-				])
+				emit(P::MarkerStart, value.clone());
+				emit(P::MarkerMid, value.clone());
+				emit(P::MarkerEnd, value);
+				Ok(())
 			},
-			P::TextBox => text_box(input),
+			P::TextBox => text_box(input, &mut emit),
 			other => reject!("error.is_not_a_shorthand", detail = other.name()),
 		}
 	})
