@@ -249,6 +249,47 @@ impl InlineLayout {
 		}
 	}
 
+	/// Updates this inline layout in place, reusing its existing backing buffers
+	/// for `spans`, `elements`, `segments`, `lines`, and `placements`. Returns
+	/// `true` when any observable geometry changed (matching `!same_geometry`).
+	fn update(
+		&mut self,
+		paragraph: Rc<text::Paragraph>,
+		spans: &[NodeId],
+		origin: Vec2,
+		elements: &[inline::InlineElement],
+	) -> bool {
+		let spans_same = self.spans == spans;
+		let elements_same = self.elements == elements;
+		let same_base = self.origin == origin
+			&& spans_same
+			&& elements_same
+			&& same_line_geometry(&self.paragraph, &paragraph);
+		self.origin = origin;
+		if !spans_same {
+			self.spans.clear();
+			self.spans.extend_from_slice(spans);
+		}
+		if !elements_same {
+			self.elements.clear();
+			self.elements.extend_from_slice(elements);
+		}
+		let same =
+			inline::segments_update(&paragraph, &mut self.segments, &mut self.lines, same_base);
+		if !same {
+			inline::placements_into(
+				&self.segments,
+				&self.lines,
+				&self.spans,
+				&self.elements,
+				&mut self.placements,
+			);
+		}
+		self.paragraph = paragraph;
+		self.stop_bounds.set(None);
+		!same
+	}
+
 	/// The top-left and bottom-right corners of the union of the
 	/// paragraph's caret stop boxes ([`text::Paragraph::stop_boxes`]) from
 	/// `origin`; infinitely inverted without any. Worked out once: hit tests
@@ -272,16 +313,6 @@ impl InlineLayout {
 	/// no scan.
 	fn has_paragraph(&self, paragraph: &Rc<text::Paragraph>) -> bool {
 		Rc::ptr_eq(&self.paragraph, paragraph) || self.paragraph == *paragraph
-	}
-
-	/// Whether line boxes, atomic placements and inline fragments stand.
-	fn same_geometry(&self, other: &Self) -> bool {
-		self.origin == other.origin
-			&& self.spans == other.spans
-			&& self.elements == other.elements
-			&& self.lines == other.lines
-			&& self.segments == other.segments
-			&& same_line_geometry(&self.paragraph, &other.paragraph)
 	}
 
 	/// Raster bounds in the holder's border box. Trimming and tight line
@@ -361,6 +392,8 @@ pub struct LayoutState {
 	calcs:         convert::Calcs,
 	/// Converted styles recent boxes share ([`tree::SharedStyle`]).
 	shared:        tree::StyleShare,
+	/// Reusable item and track buffers for the layout algorithms.
+	scratch:       stencil_layout::Scratch,
 }
 
 impl LayoutState {

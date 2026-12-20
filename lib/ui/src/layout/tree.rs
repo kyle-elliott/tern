@@ -1951,10 +1951,14 @@ impl<'a> Tree<'a> {
 			self.doc.mark_moved(owner);
 			self.doc.changed_layout(owner);
 		} else if !same_content {
-			let ifc =
-				InlineLayout::new(Rc::clone(paragraph), a.spans.clone(), origin, a.elements.clone());
-			changed = old.is_none_or(|old| !old.same_geometry(&ifc));
-			ifcs.set(index, ifc);
+			changed = if let Some(ifc) = ifcs.get_mut(index) {
+				ifc.update(Rc::clone(paragraph), &a.spans, origin, &a.elements)
+			} else {
+				let ifc =
+					InlineLayout::new(Rc::clone(paragraph), a.spans.clone(), origin, a.elements.clone());
+				ifcs.set(index, ifc);
+				true
+			};
 			self.doc.nodes[owner].layout.inline_changed();
 			if changed {
 				self.doc.mark_moved(owner);
@@ -2084,9 +2088,14 @@ impl<'a> Tree<'a> {
 			.as_ref()
 			.is_some_and(|old| old.origin == origin && old.has_paragraph(paragraph));
 		if !same {
-			let ifc = InlineLayout::new(Rc::clone(paragraph), vec![n], origin, Vec::new());
+			let paragraph = Rc::clone(paragraph);
 			let layout = &mut self.doc.nodes[n].layout;
-			layout.inline = Some(Box::new(ifc));
+			if let Some(ifc) = layout.inline.as_deref_mut() {
+				ifc.update(paragraph, &[n], origin, &[]);
+			} else {
+				layout.inline =
+					Some(Box::new(InlineLayout::new(paragraph, vec![n], origin, Vec::new())));
+			}
 			layout.inline_changed();
 			self.doc.mark_moved(n);
 			self.doc.changed_layout(n);
@@ -2524,6 +2533,10 @@ impl LayoutTree for Tree<'_> {
 		let (paragraph, _) = self.marker_text(marker);
 		let baseline = paragraph.lines.first().map_or_default(|l| l.baseline);
 		Some(MarkerLine { height: paragraph.height, baseline })
+	}
+
+	fn scratch(&mut self) -> Option<&mut engine::Scratch> {
+		Some(&mut self.doc.layout.scratch)
 	}
 }
 

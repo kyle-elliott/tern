@@ -1260,14 +1260,86 @@ pub(super) struct Segment {
 /// The [`Segment`]s of `paragraph`, in line and visual order, and where each
 /// line's begin (one entry per line plus the end): one pass over the stops.
 pub(super) fn segments(paragraph: &text::Paragraph) -> (Vec<Segment>, Vec<u32>) {
-	let mut out: Vec<Segment> = Vec::new();
-	let mut lines = Vec::with_capacity(paragraph.lines.len() + 1);
+	let mut out = Vec::new();
+	let mut lines = Vec::new();
+	segments_into(paragraph, &mut out, &mut lines);
+	(out, lines)
+}
+
+/// Fills `out` and `lines` with the [`Segment`]s of `paragraph` and where each
+/// line's begin, reusing their backing allocations.
+pub(super) fn segments_into(
+	paragraph: &text::Paragraph,
+	out: &mut Vec<Segment>,
+	lines: &mut Vec<u32>,
+) {
+	out.clear();
+	out.reserve(paragraph.lines.len());
+	lines.clear();
+	lines.reserve(paragraph.lines.len() + 1);
 	for line in 0..paragraph.lines.len() {
 		lines.push(index(out.len()));
 		out.extend(line_segments(paragraph, line));
 	}
 	lines.push(index(out.len()));
-	(out, lines)
+}
+
+/// Updates `out` and `lines` in place from `paragraph` in a single pass.
+/// When `check_same` is `true` and the resulting segments and line offsets
+/// match what was already stored, returns `true` without modifying them.
+pub(super) fn segments_update(
+	paragraph: &text::Paragraph,
+	out: &mut Vec<Segment>,
+	lines: &mut Vec<u32>,
+	check_same: bool,
+) -> bool {
+	let n_lines = paragraph.lines.len();
+	let mut same = check_same && lines.len() == n_lines + 1;
+	if !same {
+		segments_into(paragraph, out, lines);
+		return false;
+	}
+	let old_len = out.len();
+	let mut pos = 0usize;
+	for line in 0..n_lines {
+		let start = index(pos);
+		if same && lines[line] != start {
+			same = false;
+			lines.truncate(line);
+			out.truncate(pos);
+		}
+		if !same {
+			lines.push(start);
+			out.extend(line_segments(paragraph, line));
+			pos = out.len();
+			continue;
+		}
+		for seg in line_segments(paragraph, line) {
+			if same {
+				if out.get(pos) == Some(&seg) {
+					pos += 1;
+					continue;
+				}
+				same = false;
+				lines.truncate(line + 1);
+				out.truncate(pos);
+			}
+			out.push(seg);
+			pos += 1;
+		}
+	}
+	if same {
+		let end = index(pos);
+		if pos == old_len && lines[n_lines] == end {
+			return true;
+		}
+		lines.truncate(n_lines);
+		lines.push(end);
+		out.truncate(pos);
+	} else {
+		lines.push(index(pos));
+	}
+	false
 }
 
 /// The geometry of each run of one span on `line`, ignoring its individual
@@ -1309,6 +1381,20 @@ pub(super) fn placements(
 	spans: &[NodeId],
 	elements: &[InlineElement],
 ) -> Vec<Placement> {
+	let mut out = Vec::new();
+	placements_into(segments, lines, spans, elements, &mut out);
+	out
+}
+
+/// Fills `out` with the indexed fragments of an IFC over `spans` and inline
+/// `elements`, reusing its backing allocation.
+pub(super) fn placements_into(
+	segments: &[Segment],
+	lines: &[u32],
+	spans: &[NodeId],
+	elements: &[InlineElement],
+	out: &mut Vec<Placement>,
+) {
 	let mut span_lines = smallvec::SmallVec::<[Range<u32>; 4]>::from_elem(NO_LINES, spans.len());
 	for (line, &[start, end]) in lines.array_windows().enumerate() {
 		let line = index(line);
@@ -1320,7 +1406,8 @@ pub(super) fn placements(
 		}
 	}
 	let unite = |a: &Range<u32>, b: &Range<u32>| a.start.min(b.start)..a.end.max(b.end);
-	let mut out = Vec::with_capacity(elements.len() + spans.len());
+	out.clear();
+	out.reserve(elements.len() + spans.len());
 	for (i, e) in elements.iter().enumerate() {
 		let lines = span_lines
 			.get(e.spans.start as usize..e.spans.end as usize)
@@ -1350,7 +1437,6 @@ pub(super) fn placements(
 		}
 		true
 	});
-	out
 }
 
 /// Implements [`InlineLayout::span_rects`].
