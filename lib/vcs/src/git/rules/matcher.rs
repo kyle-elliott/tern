@@ -137,45 +137,31 @@ impl Attributes {
 	}
 }
 
-/// What a set macro assigns, by name, among `macros` (later definitions
-/// win) and git's built-in `binary`.
-pub(super) fn expand<'a>(
-	name: &str,
-	macros: &'a [&'a (String, Vec<(String, State)>)],
-) -> Option<Vec<(String, State)>> {
-	if let Some((_, attrs)) = macros
-		.iter()
-		.rev()
-		.find(|(macro_name, _)| macro_name == name)
-	{
-		return Some(attrs.clone());
-	}
-	(name == "binary").then(|| {
-		["diff", "merge", "text"]
-			.into_iter()
-			.map(|attr| (attr.to_owned(), State::Unset))
-			.collect()
-	})
-}
-
 /// Whether the assignments `attrs` touch `name`, directly or through a set
 /// macro (one level per definition, as deep as definitions nest).
-pub(super) fn assigns(
-	attrs: &[(String, State)],
+pub(super) fn assigns<'a>(
+	attrs: &'a [(String, State)],
 	name: &str,
-	macros: &[&(String, Vec<(String, State)>)],
+	macros: &'a [&'a (String, Vec<(String, State)>)],
 	depth: usize,
-) -> Option<State> {
+) -> Option<&'a State> {
+	const UNSET: &State = &State::Unset;
 	let mut found = None;
 	for (attr, state) in attrs {
 		if attr == name {
-			found = Some(state.clone());
-		} else if depth < 8
-			&& *state == State::Set
-			&& let Some(expanded) = expand(attr, macros)
-			&& let Some(state) = assigns(&expanded, name, macros, depth + 1)
-		{
 			found = Some(state);
+		} else if depth < 8 && *state == State::Set {
+			if let Some((_, expanded)) = macros
+				.iter()
+				.rev()
+				.find(|(macro_name, _)| macro_name == attr)
+			{
+				if let Some(state) = assigns(expanded, name, macros, depth + 1) {
+					found = Some(state);
+				}
+			} else if attr == "binary" && matches!(name, "diff" | "merge" | "text") {
+				found = Some(UNSET);
+			}
 		}
 	}
 	found

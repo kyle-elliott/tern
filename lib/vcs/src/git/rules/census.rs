@@ -2,7 +2,6 @@
 //! worktree, the other rules files in effect, and suggestions.
 
 use std::{
-	cmp::Reverse,
 	fs,
 	path::{Path, PathBuf},
 	sync::atomic::AtomicBool,
@@ -240,30 +239,57 @@ struct Tally {
 }
 
 impl Tally {
-	/// Counts a file or a measured folder (`files` inside it).
-	fn add(&mut self, path: String, files: u64, bytes: u64, folder: bool) {
+	/// Whether `(bytes, path)` belongs in the sorted [`TOP`] largest matches.
+	fn enters_top(&self, path: &str, bytes: u64) -> bool {
+		let Some((last_path, last_bytes, _)) = self.top.last() else {
+			return true;
+		};
+		self.top.len() < TOP
+			|| bytes > *last_bytes
+			|| (bytes == *last_bytes && path < last_path.as_str())
+	}
+
+	/// Inserts an owned `(path, bytes, folder)` into the sorted [`TOP`] list.
+	fn insert_top(&mut self, path: String, bytes: u64, folder: bool) {
+		let pos = self
+			.top
+			.partition_point(|(p, b, _)| *b > bytes || (*b == bytes && p.as_str() < path.as_str()));
+		if pos >= TOP {
+			return;
+		}
+		if self.top.len() == TOP {
+			self.top.pop();
+		}
+		self.top.insert(pos, (path, bytes, folder));
+	}
+
+	/// Counts a file or a measured folder (`files` inside it), allocating
+	/// `path` only when it makes the [`TOP`] largest matches.
+	fn add(&mut self, path: &str, files: u64, bytes: u64, folder: bool) {
 		if folder {
 			self.folders += 1;
 		}
 		self.files += files;
 		self.bytes += bytes;
-		self.top.push((path, bytes, folder));
-		if self.top.len() >= TOP * 8 {
-			self.trim();
+		if self.enters_top(path, bytes) {
+			self.insert_top(path.to_owned(), bytes, folder);
 		}
 	}
 
-	/// Keeps the [`TOP`] largest matches, biggest first.
-	fn trim(&mut self) {
-		self
-			.top
-			.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-		self.top.truncate(TOP);
+	/// Like [`Self::add`] when the caller already owns `path`.
+	fn add_owned(&mut self, path: String, files: u64, bytes: u64, folder: bool) {
+		if folder {
+			self.folders += 1;
+		}
+		self.files += files;
+		self.bytes += bytes;
+		if self.enters_top(&path, bytes) {
+			self.insert_top(path, bytes, folder);
+		}
 	}
 
 	/// The figures for the view.
-	fn into_facts(mut self, partial: bool) -> RuleFacts {
-		self.trim();
+	fn into_facts(self, partial: bool) -> RuleFacts {
 		RuleFacts {
 			files:   self.files,
 			folders: self.folders,
@@ -295,24 +321,26 @@ fn per_rule(
 }
 
 /// Paths in the index: to tell tracked files from untracked ones and to keep
-/// suggestions from ignoring tracked names.
-struct Tracked {
+/// suggestions from ignoring tracked names. Borrows directly from the index
+/// so building the table allocates no per-entry path strings.
+struct Tracked<'idx> {
 	/// Every entry's path (repo-relative).
-	files:     HashSet<String>,
+	files:     HashSet<&'idx str>,
 	/// Every folder holding an entry, without the trailing `/`.
-	dirs:      HashSet<String>,
+	dirs:      HashSet<&'idx str>,
 	/// Every entry's [`file_key`].
 	keys:      HashSet<String>,
 	/// Every folder name holding an entry.
-	dir_names: HashSet<String>,
+	dir_names: HashSet<&'idx str>,
 }
 
-impl Tracked {
+impl<'idx> Tracked<'idx> {
 	/// The paths of `index`.
-	fn new(index: &gix::index::File) -> Self {
+	fn new(index: &'idx gix::index::File) -> Self {
+		let count = index.entries().len();
 		let mut tracked = Self {
-			files:     HashSet::default(),
-			dirs:      HashSet::default(),
+			files:     HashSet::with_capacity_and_hasher(count, Default::default()),
+			dirs:      HashSet::with_capacity_and_hasher(count / 4, Default::default()),
 			keys:      HashSet::default(),
 			dir_names: HashSet::default(),
 		};
@@ -320,19 +348,22 @@ impl Tracked {
 			let Ok(path) = std::str::from_utf8(entry.path(index)) else {
 				continue;
 			};
-			if !tracked.files.insert(path.to_owned()) {
+			if !tracked.files.insert(path) {
 				continue;
 			}
 			let name = path.rsplit('/').next().unwrap_or(path);
-			tracked.keys.insert(file_key(name));
+			with_file_key(name, |key| {
+				if !tracked.keys.contains(key) {
+					tracked.keys.insert(key.to_owned());
+				}
+			});
 			for (slash, _) in path.rmatch_indices('/') {
 				let dir = &path[..slash];
-				if !tracked.dirs.insert(dir.to_owned()) {
+				if !tracked.dirs.insert(dir) {
 					break;
 				}
-				tracked
-					.dir_names
-					.insert(dir.rsplit('/').next().unwrap_or(dir).to_owned());
+				let dir_name = dir.rsplit('/').next().unwrap_or(dir);
+				tracked.dir_names.insert(dir_name);
 			}
 		}
 		tracked
@@ -359,12 +390,46 @@ impl Tracked {
 	}
 }
 
-/// The pattern grouping a file name: `*.ext`, or the name itself for
-/// dotfiles and names without an extension.
-fn file_key(name: &str) -> String {
+/// Calls `f` with the pattern grouping `name`: `*.ext`, or `name` itself for
+/// dotfiles and names without an extension, without heap allocation for
+/// extensions up to 127 bytes.
+fn with_file_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
 	match name.rfind('.') {
-		Some(dot) if dot > 0 && dot + 1 < name.len() => format!("*{}", &name[dot..]),
-		_ => name.to_owned(),
+		Some(dot) if dot > 0 && dot + 1 < name.len() => {
+			let ext = &name[dot..];
+			if ext.len() < 128 {
+				let mut buf = [0u8; 128];
+				buf[0] = b'*';
+				buf[1..=ext.len()].copy_from_slice(ext.as_bytes());
+				if let Ok(key) = std::str::from_utf8(&buf[..=ext.len()]) {
+					return f(key);
+				}
+			}
+			f(&format!("*{ext}"))
+		},
+		_ => f(name),
+	}
+}
+
+/// Calls `f` with `"{dir}/"` without heap allocation for names up to 127 bytes.
+fn with_dir_key<R>(dir: &str, f: impl FnOnce(&str) -> R) -> R {
+	if dir.len() < 128 {
+		let mut buf = [0u8; 128];
+		buf[..dir.len()].copy_from_slice(dir.as_bytes());
+		buf[dir.len()] = b'/';
+		if let Ok(key) = std::str::from_utf8(&buf[..=dir.len()]) {
+			return f(key);
+		}
+	}
+	f(&format!("{dir}/"))
+}
+
+/// Increments `map[key]`, allocating an owned key only on first insertion.
+fn bump_count(map: &mut HashMap<String, u64>, key: &str) {
+	if let Some(count) = map.get_mut(key) {
+		*count += 1;
+	} else {
+		map.insert(key.to_owned(), 1);
 	}
 }
 
@@ -400,40 +465,74 @@ struct Pending {
 impl Pending {
 	/// Counts the files below the folder and their bytes, leaving out tracked
 	/// ones, until `clock` is up.
-	fn measure(&mut self, tracked: Option<&Tracked>, clock: &Clock<'_>) {
-		let mut stack = vec![(self.abs.clone(), self.tracked.clone())];
-		while let Some((dir, rel)) = stack.pop() {
-			if clock.up() {
+	fn measure(&mut self, tracked: Option<&Tracked<'_>>, clock: &Clock<'_>) {
+		let mut abs_buf = self.abs.clone();
+		let mut rel_buf = self.tracked.clone();
+		self.measure_dir(&mut abs_buf, &mut rel_buf, tracked, clock);
+	}
+
+	fn measure_dir(
+		&mut self,
+		abs_buf: &mut PathBuf,
+		rel_buf: &mut Option<String>,
+		tracked: Option<&Tracked<'_>>,
+		clock: &Clock<'_>,
+	) {
+		if clock.up() {
+			self.cut = true;
+			return;
+		}
+		let Ok(entries) = fs::read_dir(&*abs_buf) else {
+			return;
+		};
+		for entry in entries.flatten() {
+			if clock.cancelled() {
 				self.cut = true;
 				return;
 			}
-			let Ok(entries) = fs::read_dir(&dir) else {
+			let Ok(file_type) = entry.file_type() else {
 				continue;
 			};
-			for entry in entries.flatten() {
-				if clock.cancelled() {
-					self.cut = true;
-					return;
-				}
-				let Ok(file_type) = entry.file_type() else {
-					continue;
-				};
-				let rel = rel
-					.as_ref()
-					.map(|rel| format!("{rel}{}", entry.file_name().to_string_lossy()));
-				if file_type.is_dir() {
-					stack.push((entry.path(), rel.map(|rel| rel + "/")));
-					continue;
-				}
-				if rel
-					.as_ref()
-					.is_some_and(|rel| tracked.is_some_and(|tracked| tracked.files.contains(rel)))
-				{
-					continue;
-				}
+			let is_dir = file_type.is_dir();
+			if !is_dir && rel_buf.is_none() {
 				self.files += 1;
 				self.bytes += entry.metadata().map_or(0, |meta| meta.len());
+				continue;
 			}
+			let file_name = entry.file_name();
+			let rel_len = if let Some(rel) = rel_buf.as_mut() {
+				let len = rel.len();
+				rel.push_str(&file_name.to_string_lossy());
+				Some(len)
+			} else {
+				None
+			};
+			if is_dir {
+				abs_buf.push(&file_name);
+				if let Some(rel) = rel_buf.as_mut() {
+					rel.push('/');
+				}
+				self.measure_dir(abs_buf, rel_buf, tracked, clock);
+				abs_buf.pop();
+				if let (Some(rel), Some(len)) = (rel_buf.as_mut(), rel_len) {
+					rel.truncate(len);
+				}
+				if self.cut {
+					return;
+				}
+				continue;
+			}
+			let is_tracked = rel_buf
+				.as_deref()
+				.is_some_and(|rel| tracked.is_some_and(|tracked| tracked.files.contains(rel)));
+			if let (Some(rel), Some(len)) = (rel_buf.as_mut(), rel_len) {
+				rel.truncate(len);
+			}
+			if is_tracked {
+				continue;
+			}
+			self.files += 1;
+			self.bytes += entry.metadata().map_or(0, |meta| meta.len());
 		}
 	}
 }
@@ -448,7 +547,7 @@ struct IgnoreWalk<'a> {
 	weaker:    &'a [&'a Ignores],
 	/// The index's paths; `None` outside git (no nested `.gitignore` files,
 	/// nothing tracked or untracked).
-	tracked:   Option<&'a Tracked>,
+	tracked:   Option<&'a Tracked<'a>>,
 	/// The file measured.
 	this_file: &'a Path,
 	/// When to stop.
@@ -470,7 +569,7 @@ impl<'a> IgnoreWalk<'a> {
 	fn new(
 		this: &'a Ignores,
 		weaker: &'a [&'a Ignores],
-		tracked: Option<&'a Tracked>,
+		tracked: Option<&'a Tracked<'a>>,
 		this_file: &'a Path,
 		case: Case,
 		clock: &'a Clock<'a>,
@@ -493,7 +592,10 @@ impl<'a> IgnoreWalk<'a> {
 	/// Walks the folder `abs` (`rel` from the walk's root).
 	fn run(&mut self, abs: &Path, rel: &str) {
 		let mut deeper = Vec::new();
-		self.visit(abs, rel, &mut deeper, None);
+		let mut abs_buf = abs.to_path_buf();
+		let mut rel_buf = String::with_capacity(rel.len() + 128);
+		rel_buf.push_str(rel);
+		self.visit(&mut abs_buf, &mut rel_buf, &mut deeper, None);
 	}
 
 	/// Who decides `rel`: the deepest file with a matching pattern.
@@ -514,11 +616,12 @@ impl<'a> IgnoreWalk<'a> {
 		Decision::None
 	}
 
-	/// Walks one folder that is not ignored.
+	/// Walks one folder that is not ignored, reusing `abs_buf` and `rel_buf`
+	/// across entries to avoid per-entry path allocations.
 	fn visit(
 		&mut self,
-		abs: &Path,
-		dir_rel: &str,
+		abs_buf: &mut PathBuf,
+		rel_buf: &mut String,
 		deeper: &mut Vec<Ignores>,
 		untracked_top: Option<&str>,
 	) {
@@ -528,17 +631,19 @@ impl<'a> IgnoreWalk<'a> {
 		}
 		let mut pushed = false;
 		if self.tracked.is_some() {
-			let gitignore = abs.join(".gitignore");
-			if gitignore != self.this_file
-				&& let Ok(text) = fs::read(&gitignore)
+			abs_buf.push(".gitignore");
+			if abs_buf.as_path() != self.this_file
+				&& let Ok(text) = fs::read(&*abs_buf)
 			{
-				let list = Ignores::parse(&text, dir_rel.to_owned());
-				self.nested.push((gitignore, list.patterns.len()));
+				let list = Ignores::parse(&text, rel_buf.clone());
+				self.nested.push((abs_buf.clone(), list.patterns.len()));
 				deeper.push(list);
 				pushed = true;
 			}
+			abs_buf.pop();
 		}
-		if let Ok(entries) = fs::read_dir(abs) {
+		let dir_rel_len = rel_buf.len();
+		if let Ok(entries) = fs::read_dir(&*abs_buf) {
 			for entry in entries.flatten() {
 				if self.clock.cancelled() {
 					self.cut = true;
@@ -554,27 +659,38 @@ impl<'a> IgnoreWalk<'a> {
 					continue;
 				}
 				let is_dir = file_type.is_dir();
-				let rel = format!("{dir_rel}{name}");
-				let local = rel[self.this.base.len()..].to_owned();
+				rel_buf.truncate(dir_rel_len);
+				rel_buf.push_str(&name);
 				let tracked = self.tracked;
 				let is_tracked = |rel: &str| tracked.is_some_and(|tracked| tracked.files.contains(rel));
-				let decision = self.decide(deeper, &rel, is_dir);
+				let decision = self.decide(deeper, rel_buf, is_dir);
 				// A path a `!` rule keeps on purpose is no suggestion.
 				let kept = matches!(decision, Decision::This(_) | Decision::Other(false));
 				match decision {
 					Decision::This(idx) if !self.this.negated(idx) => {
+						let local = &rel_buf[self.this.base.len()..];
 						if is_dir {
-							let holds_tracked = tracked.is_some_and(|tracked| tracked.dirs.contains(&rel));
-							self.pending.push(Pending {
-								rule: idx,
-								local,
-								abs: entry.path(),
-								tracked: holds_tracked.then(|| format!("{rel}/")),
-								files: 0,
-								bytes: 0,
-								cut: false,
+							let holds_tracked =
+								tracked.is_some_and(|tracked| tracked.dirs.contains(rel_buf.as_str()));
+							abs_buf.push(&name);
+							let abs_path = abs_buf.clone();
+							abs_buf.pop();
+							let tracked_rel = holds_tracked.then(|| {
+								let mut s = String::with_capacity(rel_buf.len() + 1);
+								s.push_str(rel_buf);
+								s.push('/');
+								s
 							});
-						} else if !is_tracked(&rel) {
+							self.pending.push(Pending {
+								rule:    idx,
+								local:   local.to_owned(),
+								abs:     abs_path,
+								tracked: tracked_rel,
+								files:   0,
+								bytes:   0,
+								cut:     false,
+							});
+						} else if !is_tracked(rel_buf) {
 							let size = entry.metadata().map_or(0, |meta| meta.len());
 							self.tally[idx].add(local, 1, size, false);
 						}
@@ -586,6 +702,7 @@ impl<'a> IgnoreWalk<'a> {
 						if is_dir {
 							self.tally[idx].folders += 1;
 						} else {
+							let local = &rel_buf[self.this.base.len()..];
 							let size = entry.metadata().map_or(0, |meta| meta.len());
 							self.tally[idx].add(local, 1, size, false);
 						}
@@ -593,27 +710,41 @@ impl<'a> IgnoreWalk<'a> {
 					Decision::Other(false) | Decision::None => {},
 				}
 				if is_dir {
+					abs_buf.push(&name);
 					if let Some(tracked) = tracked {
 						// A submodule or a nested repository: not ours.
-						if tracked.files.contains(&rel) || entry.path().join(".git").exists() {
+						if tracked.files.contains(rel_buf.as_str()) {
+							abs_buf.pop();
+							continue;
+						}
+						abs_buf.push(".git");
+						let is_nested_repo = abs_buf.exists();
+						abs_buf.pop();
+						if is_nested_repo {
+							abs_buf.pop();
 							continue;
 						}
 					}
 					let top = untracked_top.or_else(|| {
 						tracked
-							.is_some_and(|tracked| !tracked.dirs.contains(&rel))
+							.is_some_and(|tracked| !tracked.dirs.contains(rel_buf.as_str()))
 							.then_some(name.as_str())
 					});
-					self.visit(&entry.path(), &format!("{rel}/"), deeper, top);
+					rel_buf.push('/');
+					self.visit(abs_buf, rel_buf, deeper, top);
+					abs_buf.pop();
 					if self.cut {
 						break;
 					}
-				} else if tracked.is_some() && !kept && !is_tracked(&rel) {
-					let key = untracked_top.map_or_else(|| file_key(&name), |dir| format!("{dir}/"));
-					*self.untracked.entry(key).or_default() += 1;
+				} else if tracked.is_some() && !kept && !is_tracked(rel_buf) {
+					match untracked_top {
+						Some(dir) => with_dir_key(dir, |key| bump_count(&mut self.untracked, key)),
+						None => with_file_key(&name, |key| bump_count(&mut self.untracked, key)),
+					}
 				}
 			}
 		}
+		rel_buf.truncate(dir_rel_len);
 		if pushed {
 			deeper.pop();
 		}
@@ -627,7 +758,7 @@ impl<'a> IgnoreWalk<'a> {
 		for pending in self.pending {
 			let tally = &mut self.tally[pending.rule];
 			tally.partial |= pending.cut;
-			tally.add(pending.local, pending.files, pending.bytes, true);
+			tally.add_owned(pending.local, pending.files, pending.bytes, true);
 		}
 		let tallies = self
 			.this
@@ -650,7 +781,7 @@ fn tracked_matches(
 	clock: &Clock<'_>,
 ) -> HashMap<usize, Vec<String>> {
 	let mut out: HashMap<usize, Vec<String>> = HashMap::default();
-	let mut memo: HashMap<String, Option<usize>> = HashMap::default();
+	let mut memo: HashMap<&str, Option<usize>> = HashMap::default();
 	let mut last: Option<&BStr> = None;
 	for entry in index.entries() {
 		if clock.cancelled() {
@@ -685,11 +816,11 @@ fn tracked_matches(
 
 /// The pattern of `this` ignoring the folder `dir` (repo-relative, no
 /// trailing `/`) or one above it, below `this`'s folder.
-fn ignored_folder(
+fn ignored_folder<'idx>(
 	this: &Ignores,
-	dir: &str,
+	dir: &'idx str,
 	case: Case,
-	memo: &mut HashMap<String, Option<usize>>,
+	memo: &mut HashMap<&'idx str, Option<usize>>,
 ) -> Option<usize> {
 	if dir.len() < this.base.len() {
 		return None;
@@ -701,7 +832,7 @@ fn ignored_folder(
 		.rfind('/')
 		.and_then(|slash| ignored_folder(this, &dir[..slash], case, memo))
 		.or_else(|| this.last(dir, true, case).filter(|&idx| !this.negated(idx)));
-	memo.insert(dir.to_owned(), found);
+	memo.insert(dir, found);
 	found
 }
 
@@ -759,21 +890,67 @@ fn attributes_census(
 	base: &Path,
 	case: Case,
 	clock: &Clock<'_>,
-	mut excludes: Option<&mut Excludes>,
+	excludes: Option<&mut Excludes>,
 	elsewhere: &mut dyn FnMut(&str) -> Option<(bool, bool)>,
 ) -> Facts {
-	let mut tally: Vec<Tally> = this.rules.iter().map(|_| Tally::default()).collect();
-	let mut large: HashMap<String, (u64, u64)> = HashMap::default();
 	let macros: Vec<_> = this.macros.iter().collect();
-	let mut stack = vec![(base.to_owned(), this.base.clone())];
-	let mut cut = false;
-	'walk: while let Some((dir, dir_rel)) = stack.pop() {
-		if clock.up() {
-			cut = true;
-			break;
+	let mut walk = AttrsWalk {
+		this,
+		macros: &macros,
+		case,
+		clock,
+		excludes,
+		elsewhere,
+		tally: this.rules.iter().map(|_| Tally::default()).collect(),
+		large: HashMap::default(),
+		cut: false,
+	};
+	let mut abs_buf = base.to_path_buf();
+	let mut rel_buf = String::with_capacity(this.base.len() + 128);
+	rel_buf.push_str(&this.base);
+	walk.visit(&mut abs_buf, &mut rel_buf);
+	let mut large: Vec<Large> = walk
+		.large
+		.into_iter()
+		.map(|(pattern, (files, bytes))| Large { pattern, files, bytes })
+		.collect();
+	large.sort_by(|a, b| {
+		b.bytes
+			.cmp(&a.bytes)
+			.then_with(|| a.pattern.cmp(&b.pattern))
+	});
+	large.truncate(TOP);
+	let tallies = this
+		.rules
+		.iter()
+		.map(|rule| rule.line)
+		.zip(walk.tally)
+		.collect();
+	Facts { rules: per_rule(text, Flavor::Attributes, tallies, walk.cut), large, ..Facts::default() }
+}
+
+/// Reusable-buffer DFS state for [`attributes_census`].
+struct AttrsWalk<'a> {
+	this:      &'a Attributes,
+	macros:    &'a [&'a (String, Vec<(String, State)>)],
+	case:      Case,
+	clock:     &'a Clock<'a>,
+	excludes:  Option<&'a mut Excludes>,
+	elsewhere: &'a mut dyn FnMut(&str) -> Option<(bool, bool)>,
+	tally:     Vec<Tally>,
+	large:     HashMap<String, (u64, u64)>,
+	cut:       bool,
+}
+
+impl AttrsWalk<'_> {
+	fn visit(&mut self, abs_buf: &mut PathBuf, rel_buf: &mut String) {
+		if self.clock.up() {
+			self.cut = true;
+			return;
 		}
-		let Ok(entries) = fs::read_dir(&dir) else {
-			continue;
+		let dir_rel_len = rel_buf.len();
+		let Ok(entries) = fs::read_dir(&*abs_buf) else {
+			return;
 		};
 		for entry in entries.flatten() {
 			let Ok(name) = entry.file_name().into_string() else {
@@ -786,55 +963,66 @@ fn attributes_census(
 				continue;
 			}
 			let is_dir = file_type.is_dir();
-			let rel = format!("{dir_rel}{name}");
-			if let Some(excludes) = excludes.as_deref_mut()
-				&& excludes.is_ignored(rel.as_bytes(), is_dir)
+			rel_buf.truncate(dir_rel_len);
+			rel_buf.push_str(&name);
+			if let Some(excludes) = self.excludes.as_deref_mut()
+				&& excludes.is_ignored(rel_buf.as_bytes(), is_dir)
 			{
 				continue;
 			}
 			if is_dir {
-				if excludes.is_some() && entry.path().join(".git").exists() {
-					continue;
+				abs_buf.push(&name);
+				if self.excludes.is_some() {
+					abs_buf.push(".git");
+					let is_nested_repo = abs_buf.exists();
+					abs_buf.pop();
+					if is_nested_repo {
+						abs_buf.pop();
+						continue;
+					}
 				}
-				stack.push((entry.path(), rel + "/"));
+				rel_buf.push('/');
+				self.visit(abs_buf, rel_buf);
+				abs_buf.pop();
+				if self.cut {
+					break;
+				}
 				continue;
 			}
 			let size = entry.metadata().map_or(0, |meta| meta.len());
-			let local = &rel[this.base.len()..];
+			let local = &rel_buf[self.this.base.len()..];
 			let mut lfs_here = None;
-			for (idx, rule) in this.rules.iter().enumerate() {
-				if this.matches(idx, &rel, case) {
-					tally[idx].add(local.to_owned(), 1, size, false);
-					if let Some(state) = matcher::assigns(&rule.attrs, "filter", &macros, 0) {
-						lfs_here = Some(state == State::Value("lfs".to_owned()));
+			for (idx, rule) in self.this.rules.iter().enumerate() {
+				if self.this.matches(idx, rel_buf, self.case) {
+					self.tally[idx].add(local, 1, size, false);
+					if let Some(state) = matcher::assigns(&rule.attrs, "filter", self.macros, 0) {
+						lfs_here = Some(matches!(state, State::Value(value) if value == "lfs"));
 					}
 				}
 			}
 			if size >= LARGE {
-				let covered = match elsewhere(&rel) {
+				let covered = match (self.elsewhere)(rel_buf) {
 					Some((true, lfs)) => lfs,
 					other => lfs_here
 						.or_else(|| other.map(|(_, lfs)| lfs))
 						.unwrap_or(false),
 				};
 				if !covered {
-					let group = large.entry(file_key(&name)).or_default();
-					group.0 += 1;
-					group.1 += size;
+					with_file_key(&name, |key| {
+						if let Some(group) = self.large.get_mut(key) {
+							group.0 += 1;
+							group.1 += size;
+						} else {
+							self.large.insert(key.to_owned(), (1, size));
+						}
+					});
 				}
 			}
-			if clock.cancelled() {
-				cut = true;
-				break 'walk;
+			if self.clock.cancelled() {
+				self.cut = true;
+				break;
 			}
 		}
+		rel_buf.truncate(dir_rel_len);
 	}
-	let mut large: Vec<Large> = large
-		.into_iter()
-		.map(|(pattern, (files, bytes))| Large { pattern, files, bytes })
-		.collect();
-	large.sort_by_key(|large| (Reverse(large.bytes), large.pattern.clone()));
-	large.truncate(TOP);
-	let tallies = this.rules.iter().map(|rule| rule.line).zip(tally).collect();
-	Facts { rules: per_rule(text, Flavor::Attributes, tallies, cut), large, ..Facts::default() }
 }
