@@ -284,7 +284,8 @@ fn parse_hunk<'a>(
 ) -> std::result::Result<(Hunk<'a>, usize), ApplyFailure> {
 	let header = lines[start].trim_end_matches('\n');
 	let (old_start, old_count, new_start, new_count) = parse_hunk_header(header)?;
-	let mut body: Vec<HunkLine<'a>> = Vec::with_capacity(old_count.max(new_count));
+	let remaining = lines.len().saturating_sub(start + 1);
+	let mut body: Vec<HunkLine<'a>> = Vec::with_capacity(old_count.max(new_count).min(remaining));
 	let mut index = start + 1;
 	while index < lines.len() {
 		let line = lines[index];
@@ -1048,12 +1049,8 @@ fn write_index_overlay_at(
 				continue;
 			}
 			let rela_path = entry.path(previous);
-			let overridden = match std::str::from_utf8(rela_path) {
-				Ok(path_str) => overlay.changes.contains_key(path_str),
-				Err(_) => overlay
-					.changes
-					.contains_key(rela_path.to_str_lossy().as_ref()),
-			};
+			let overridden = std::str::from_utf8(rela_path)
+				.is_ok_and(|path_str| overlay.changes.contains_key(path_str));
 			if overridden {
 				continue;
 			}
@@ -1751,5 +1748,90 @@ mod tests {
 			fs::read(temp.path().join("file.txt")).expect("untouched file"),
 			b"one\ntwo\nOTHER\nfour\nfive\n"
 		);
+	}
+
+	#[test]
+	fn patch_rejects_inflated_hunk_count_without_panicking() {
+		let temp = init(&[("file.txt", b"base\n")]);
+		let repository = repo(temp.path());
+		let huge = usize::MAX;
+		let patches = [
+			format!(
+				"diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1,{huge} +1,1 \
+				 @@\n-base\n+next\n"
+			),
+			"diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1,1000000000 \
+			 +1,1000000000 @@\n-base\n+next\n"
+				.to_owned(),
+		];
+		for patch in &patches {
+			let err = repository
+				.apply_patch(patch, &ApplyOptions::default())
+				.expect_err("malformed hunk count must fail");
+			assert!(matches!(err, Error::PatchFailed { .. }), "unexpected error: {err:?}");
+		}
+		assert_eq!(fs::read(temp.path().join("file.txt")).expect("untouched file"), b"base\n");
+	}
+
+	#[test]
+	fn patch_cached_create_utf8_replacement_preserves_raw_byte_index_entry() {
+		let temp = init(&[("base.txt", b"base\n")]);
+		let repository = repo(temp.path());
+		let gix_repo = gix::open(temp.path()).expect("open gix repo");
+		let raw_blob = gix_repo
+			.write_blob(b"raw bytes\n")
+			.expect("write raw blob")
+			.detach();
+		let index_path = temp.path().join("raw-byte.index");
+		let mut state = gix::index::State::new(gix_repo.object_hash());
+		let raw_path: &[u8] = b"bad-\xff.txt";
+		state.dangerously_push_entry(
+			Stat::default(),
+			raw_blob,
+			Flags::empty(),
+			Mode::FILE,
+			BStr::new(raw_path),
+		);
+		state.sort_entries();
+		let mut index_file = gix::index::File::from_state(state, index_path.clone());
+		index_file
+			.write(gix::index::write::Options::default())
+			.expect("write seed index");
+
+		let replacement_path = "bad-\u{FFFD}.txt";
+		let patch = format!(
+			"diff --git a/{replacement_path} b/{replacement_path}\nnew file mode 100644\n--- \
+			 /dev/null\n+++ b/{replacement_path}\n@@ -0,0 +1 @@\n+utf8 replacement\n"
+		);
+		let options = ApplyOptions {
+			cached:     true,
+			index_path: Some(index_path.clone()),
+			reverse:    false,
+			three_way:  false,
+		};
+		repository
+			.apply_patch(&patch, &options)
+			.expect("stage UTF-8 U+FFFD path alongside raw-byte entry");
+
+		let updated = gix::index::File::at(
+			&index_path,
+			gix_repo.object_hash(),
+			false,
+			gix::index::decode::Options::default(),
+		)
+		.expect("reload updated index");
+		let raw_entry = updated
+			.entry_by_path_and_stage(BStr::new(raw_path), Stage::Unconflicted)
+			.expect("raw-byte index entry must be preserved");
+		assert_eq!(raw_entry.id, raw_blob);
+		let utf8_entry = updated
+			.entry_by_path_and_stage(BStr::new(replacement_path.as_bytes()), Stage::Unconflicted)
+			.expect("new UTF-8 U+FFFD entry must be staged");
+		let staged_blob = gix_repo
+			.find_object(utf8_entry.id)
+			.expect("read staged blob")
+			.data
+			.clone();
+		assert_eq!(staged_blob, b"utf8 replacement\n");
 	}
 }

@@ -2,6 +2,7 @@
 //! worktree, the other rules files in effect, and suggestions.
 
 use std::{
+	ffi::OsString,
 	fs,
 	path::{Path, PathBuf},
 	sync::atomic::AtomicBool,
@@ -234,7 +235,8 @@ struct Tally {
 	partial: bool,
 	/// Tracked files it matches (repo-relative).
 	tracked: Vec<String>,
-	/// The largest matches (unsorted past [`TOP`] until [`Tally::trim`]).
+	/// The largest matches, kept sorted descending by bytes (then ascending by
+	/// path) up to [`TOP`].
 	top:     Vec<(String, u64, bool)>,
 }
 
@@ -328,7 +330,7 @@ struct Tracked<'idx> {
 	files:     HashSet<&'idx str>,
 	/// Every folder holding an entry, without the trailing `/`.
 	dirs:      HashSet<&'idx str>,
-	/// Every entry's [`file_key`].
+	/// Every entry's key from [`with_file_key`].
 	keys:      HashSet<String>,
 	/// Every folder name holding an entry.
 	dir_names: HashSet<&'idx str>,
@@ -340,7 +342,7 @@ impl<'idx> Tracked<'idx> {
 		let count = index.entries().len();
 		let mut tracked = Self {
 			files:     HashSet::with_capacity_and_hasher(count, Default::default()),
-			dirs:      HashSet::with_capacity_and_hasher(count / 4, Default::default()),
+			dirs:      HashSet::default(),
 			keys:      HashSet::default(),
 			dir_names: HashSet::default(),
 		};
@@ -468,13 +470,15 @@ impl Pending {
 	fn measure(&mut self, tracked: Option<&Tracked<'_>>, clock: &Clock<'_>) {
 		let mut abs_buf = self.abs.clone();
 		let mut rel_buf = self.tracked.clone();
-		self.measure_dir(&mut abs_buf, &mut rel_buf, tracked, clock);
+		let mut dirs = Vec::new();
+		self.measure_dir(&mut abs_buf, &mut rel_buf, &mut dirs, tracked, clock);
 	}
 
 	fn measure_dir(
 		&mut self,
 		abs_buf: &mut PathBuf,
 		rel_buf: &mut Option<String>,
+		dirs: &mut Vec<OsString>,
 		tracked: Option<&Tracked<'_>>,
 		clock: &Clock<'_>,
 	) {
@@ -482,57 +486,70 @@ impl Pending {
 			self.cut = true;
 			return;
 		}
-		let Ok(entries) = fs::read_dir(&*abs_buf) else {
-			return;
-		};
-		for entry in entries.flatten() {
-			if clock.cancelled() {
-				self.cut = true;
+		let mark = dirs.len();
+		let rel_len = rel_buf.as_ref().map(String::len);
+		// Close this directory's handle before recursing into subdirectories so
+		// deep trees hold at most one directory descriptor at a time.
+		{
+			let Ok(entries) = fs::read_dir(&*abs_buf) else {
 				return;
-			}
-			let Ok(file_type) = entry.file_type() else {
-				continue;
 			};
-			let is_dir = file_type.is_dir();
-			if !is_dir && rel_buf.is_none() {
+			for entry in entries.flatten() {
+				if clock.cancelled() {
+					self.cut = true;
+					break;
+				}
+				let Ok(file_type) = entry.file_type() else {
+					continue;
+				};
+				let is_dir = file_type.is_dir();
+				if !is_dir && rel_buf.is_none() {
+					self.files += 1;
+					self.bytes += entry.metadata().map_or(0, |meta| meta.len());
+					continue;
+				}
+				let file_name = entry.file_name();
+				if is_dir {
+					dirs.push(file_name);
+					continue;
+				}
+				let is_tracked = if let Some(rel) = rel_buf.as_mut() {
+					rel.push_str(&file_name.to_string_lossy());
+					let found = tracked.is_some_and(|tracked| tracked.files.contains(rel.as_str()));
+					if let Some(len) = rel_len {
+						rel.truncate(len);
+					}
+					found
+				} else {
+					false
+				};
+				if is_tracked {
+					continue;
+				}
 				self.files += 1;
 				self.bytes += entry.metadata().map_or(0, |meta| meta.len());
-				continue;
 			}
-			let file_name = entry.file_name();
-			let rel_len = if let Some(rel) = rel_buf.as_mut() {
-				let len = rel.len();
-				rel.push_str(&file_name.to_string_lossy());
-				Some(len)
-			} else {
-				None
-			};
-			if is_dir {
-				abs_buf.push(&file_name);
-				if let Some(rel) = rel_buf.as_mut() {
-					rel.push('/');
-				}
-				self.measure_dir(abs_buf, rel_buf, tracked, clock);
-				abs_buf.pop();
-				if let (Some(rel), Some(len)) = (rel_buf.as_mut(), rel_len) {
-					rel.truncate(len);
-				}
-				if self.cut {
-					return;
-				}
-				continue;
+		}
+		if self.cut {
+			dirs.truncate(mark);
+			return;
+		}
+		while dirs.len() > mark {
+			let name = dirs.pop().expect("queued child directory");
+			abs_buf.push(&name);
+			if let Some(rel) = rel_buf.as_mut() {
+				rel.push_str(&name.to_string_lossy());
+				rel.push('/');
 			}
-			let is_tracked = rel_buf
-				.as_deref()
-				.is_some_and(|rel| tracked.is_some_and(|tracked| tracked.files.contains(rel)));
+			self.measure_dir(abs_buf, rel_buf, dirs, tracked, clock);
+			abs_buf.pop();
 			if let (Some(rel), Some(len)) = (rel_buf.as_mut(), rel_len) {
 				rel.truncate(len);
 			}
-			if is_tracked {
-				continue;
+			if self.cut {
+				dirs.truncate(mark);
+				return;
 			}
-			self.files += 1;
-			self.bytes += entry.metadata().map_or(0, |meta| meta.len());
 		}
 	}
 }
@@ -558,7 +575,8 @@ struct IgnoreWalk<'a> {
 	pending:   Vec<Pending>,
 	/// The `.gitignore` files below the measured one, with their rule counts.
 	nested:    Vec<(PathBuf, usize)>,
-	/// Untracked, not ignored files by [`file_key`] or top untracked folder.
+	/// Untracked, not ignored files by [`with_file_key`] or top untracked
+	/// folder ([`with_dir_key`]).
 	untracked: HashMap<String, u64>,
 	/// The walk ran out of time.
 	cut:       bool,
@@ -592,10 +610,11 @@ impl<'a> IgnoreWalk<'a> {
 	/// Walks the folder `abs` (`rel` from the walk's root).
 	fn run(&mut self, abs: &Path, rel: &str) {
 		let mut deeper = Vec::new();
+		let mut dirs = Vec::new();
 		let mut abs_buf = abs.to_path_buf();
 		let mut rel_buf = String::with_capacity(rel.len() + 128);
 		rel_buf.push_str(rel);
-		self.visit(&mut abs_buf, &mut rel_buf, &mut deeper, None);
+		self.visit(&mut abs_buf, &mut rel_buf, &mut deeper, &mut dirs, None);
 	}
 
 	/// Who decides `rel`: the deepest file with a matching pattern.
@@ -623,6 +642,7 @@ impl<'a> IgnoreWalk<'a> {
 		abs_buf: &mut PathBuf,
 		rel_buf: &mut String,
 		deeper: &mut Vec<Ignores>,
+		dirs: &mut Vec<(String, bool)>,
 		untracked_top: Option<&str>,
 	) {
 		if self.clock.up() {
@@ -643,6 +663,7 @@ impl<'a> IgnoreWalk<'a> {
 			abs_buf.pop();
 		}
 		let dir_rel_len = rel_buf.len();
+		let mark = dirs.len();
 		if let Ok(entries) = fs::read_dir(&*abs_buf) {
 			for entry in entries.flatten() {
 				if self.clock.cancelled() {
@@ -710,32 +731,23 @@ impl<'a> IgnoreWalk<'a> {
 					Decision::Other(false) | Decision::None => {},
 				}
 				if is_dir {
-					abs_buf.push(&name);
 					if let Some(tracked) = tracked {
 						// A submodule or a nested repository: not ours.
 						if tracked.files.contains(rel_buf.as_str()) {
-							abs_buf.pop();
 							continue;
 						}
+						abs_buf.push(&name);
 						abs_buf.push(".git");
 						let is_nested_repo = abs_buf.exists();
 						abs_buf.pop();
+						abs_buf.pop();
 						if is_nested_repo {
-							abs_buf.pop();
 							continue;
 						}
 					}
-					let top = untracked_top.or_else(|| {
-						tracked
-							.is_some_and(|tracked| !tracked.dirs.contains(rel_buf.as_str()))
-							.then_some(name.as_str())
-					});
-					rel_buf.push('/');
-					self.visit(abs_buf, rel_buf, deeper, top);
-					abs_buf.pop();
-					if self.cut {
-						break;
-					}
+					let top_is_self = untracked_top.is_none()
+						&& tracked.is_some_and(|tracked| !tracked.dirs.contains(rel_buf.as_str()));
+					dirs.push((name, top_is_self));
 				} else if tracked.is_some() && !kept && !is_tracked(rel_buf) {
 					match untracked_top {
 						Some(dir) => with_dir_key(dir, |key| bump_count(&mut self.untracked, key)),
@@ -744,6 +756,22 @@ impl<'a> IgnoreWalk<'a> {
 				}
 			}
 		}
+		if !self.cut {
+			while dirs.len() > mark {
+				let (name, top_is_self) = dirs.pop().expect("queued child directory");
+				abs_buf.push(&name);
+				rel_buf.truncate(dir_rel_len);
+				rel_buf.push_str(&name);
+				rel_buf.push('/');
+				let top = untracked_top.or_else(|| top_is_self.then_some(name.as_str()));
+				self.visit(abs_buf, rel_buf, deeper, dirs, top);
+				abs_buf.pop();
+				if self.cut {
+					break;
+				}
+			}
+		}
+		dirs.truncate(mark);
 		rel_buf.truncate(dir_rel_len);
 		if pushed {
 			deeper.pop();
@@ -908,7 +936,8 @@ fn attributes_census(
 	let mut abs_buf = base.to_path_buf();
 	let mut rel_buf = String::with_capacity(this.base.len() + 128);
 	rel_buf.push_str(&this.base);
-	walk.visit(&mut abs_buf, &mut rel_buf);
+	let mut dirs = Vec::new();
+	walk.visit(&mut abs_buf, &mut rel_buf, &mut dirs);
 	let mut large: Vec<Large> = walk
 		.large
 		.into_iter()
@@ -943,86 +972,101 @@ struct AttrsWalk<'a> {
 }
 
 impl AttrsWalk<'_> {
-	fn visit(&mut self, abs_buf: &mut PathBuf, rel_buf: &mut String) {
+	fn visit(&mut self, abs_buf: &mut PathBuf, rel_buf: &mut String, dirs: &mut Vec<String>) {
 		if self.clock.up() {
 			self.cut = true;
 			return;
 		}
 		let dir_rel_len = rel_buf.len();
-		let Ok(entries) = fs::read_dir(&*abs_buf) else {
-			return;
-		};
-		for entry in entries.flatten() {
-			let Ok(name) = entry.file_name().into_string() else {
-				continue;
+		let mark = dirs.len();
+		// Close this directory's handle before recursing into subdirectories so
+		// deep trees hold at most one directory descriptor at a time.
+		{
+			let Ok(entries) = fs::read_dir(&*abs_buf) else {
+				return;
 			};
-			let Ok(file_type) = entry.file_type() else {
-				continue;
-			};
-			if name == ".git" {
-				continue;
-			}
-			let is_dir = file_type.is_dir();
-			rel_buf.truncate(dir_rel_len);
-			rel_buf.push_str(&name);
-			if let Some(excludes) = self.excludes.as_deref_mut()
-				&& excludes.is_ignored(rel_buf.as_bytes(), is_dir)
-			{
-				continue;
-			}
-			if is_dir {
-				abs_buf.push(&name);
-				if self.excludes.is_some() {
-					abs_buf.push(".git");
-					let is_nested_repo = abs_buf.exists();
-					abs_buf.pop();
-					if is_nested_repo {
+			for entry in entries.flatten() {
+				if self.clock.cancelled() {
+					self.cut = true;
+					break;
+				}
+				let Ok(name) = entry.file_name().into_string() else {
+					continue;
+				};
+				let Ok(file_type) = entry.file_type() else {
+					continue;
+				};
+				if name == ".git" {
+					continue;
+				}
+				let is_dir = file_type.is_dir();
+				rel_buf.truncate(dir_rel_len);
+				rel_buf.push_str(&name);
+				if let Some(excludes) = self.excludes.as_deref_mut()
+					&& excludes.is_ignored(rel_buf.as_bytes(), is_dir)
+				{
+					continue;
+				}
+				if is_dir {
+					if self.excludes.is_some() {
+						abs_buf.push(&name);
+						abs_buf.push(".git");
+						let is_nested_repo = abs_buf.exists();
 						abs_buf.pop();
-						continue;
+						abs_buf.pop();
+						if is_nested_repo {
+							continue;
+						}
+					}
+					dirs.push(name);
+					continue;
+				}
+				let size = entry.metadata().map_or(0, |meta| meta.len());
+				let local = &rel_buf[self.this.base.len()..];
+				let mut lfs_here = None;
+				for (idx, rule) in self.this.rules.iter().enumerate() {
+					if self.this.matches(idx, rel_buf, self.case) {
+						self.tally[idx].add(local, 1, size, false);
+						if let Some(state) = matcher::assigns(&rule.attrs, "filter", self.macros, 0) {
+							lfs_here = Some(matches!(state, State::Value(value) if value == "lfs"));
+						}
 					}
 				}
+				if size >= LARGE {
+					let covered = match (self.elsewhere)(rel_buf) {
+						Some((true, lfs)) => lfs,
+						other => lfs_here
+							.or_else(|| other.map(|(_, lfs)| lfs))
+							.unwrap_or(false),
+					};
+					if !covered {
+						with_file_key(&name, |key| {
+							if let Some(group) = self.large.get_mut(key) {
+								group.0 += 1;
+								group.1 += size;
+							} else {
+								self.large.insert(key.to_owned(), (1, size));
+							}
+						});
+					}
+				}
+			}
+		}
+		if !self.cut {
+			while dirs.len() > mark {
+				let name = dirs.pop().expect("queued child directory");
+				abs_buf.push(&name);
+				rel_buf.truncate(dir_rel_len);
+				rel_buf.push_str(&name);
 				rel_buf.push('/');
-				self.visit(abs_buf, rel_buf);
+				self.visit(abs_buf, rel_buf, dirs);
 				abs_buf.pop();
 				if self.cut {
 					break;
 				}
-				continue;
-			}
-			let size = entry.metadata().map_or(0, |meta| meta.len());
-			let local = &rel_buf[self.this.base.len()..];
-			let mut lfs_here = None;
-			for (idx, rule) in self.this.rules.iter().enumerate() {
-				if self.this.matches(idx, rel_buf, self.case) {
-					self.tally[idx].add(local, 1, size, false);
-					if let Some(state) = matcher::assigns(&rule.attrs, "filter", self.macros, 0) {
-						lfs_here = Some(matches!(state, State::Value(value) if value == "lfs"));
-					}
-				}
-			}
-			if size >= LARGE {
-				let covered = match (self.elsewhere)(rel_buf) {
-					Some((true, lfs)) => lfs,
-					other => lfs_here
-						.or_else(|| other.map(|(_, lfs)| lfs))
-						.unwrap_or(false),
-				};
-				if !covered {
-					with_file_key(&name, |key| {
-						if let Some(group) = self.large.get_mut(key) {
-							group.0 += 1;
-							group.1 += size;
-						} else {
-							self.large.insert(key.to_owned(), (1, size));
-						}
-					});
-				}
-			}
-			if self.clock.cancelled() {
-				self.cut = true;
-				break;
 			}
 		}
+		dirs.truncate(mark);
 		rel_buf.truncate(dir_rel_len);
 	}
 }
