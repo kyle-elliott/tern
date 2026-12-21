@@ -74,14 +74,10 @@ pub fn length<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Length> {
 	let state = input.state();
 	let token = input.next()?.clone();
 	let length = if let cssparser::Token::Function(name) = token {
-		let mut buf = [0u8; 64];
-		let Some(lower) = crate::ascii_lower(&name, &mut buf) else {
-			return reject!("error.expected_a_length_calculation");
-		};
-		if !matches!(lower, "calc" | "min" | "max" | "clamp") {
+		if !values::is_math_fn(&name) {
 			return reject!("error.expected_a_length_calculation");
 		}
-		let calc = input.parse_nested_block(|i| values::math_fn_str(lower, i))?;
+		let calc = input.parse_nested_block(|i| values::math_fn_token(name, i))?;
 		if calc_dimension(&calc) != Some(true) || !finite_calc(&calc) {
 			return reject!("error.invalid_dimensions_or_nonfinite_length_calculation");
 		}

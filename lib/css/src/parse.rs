@@ -146,12 +146,19 @@ pub fn parse_inline_value(property: Property, src: &str) -> Result<Vec<Declarati
 	if !input.is_exhausted() {
 		return Err(value_error(property, &input, "expected a single declaration"));
 	}
-	let mut out = Vec::with_capacity(if property.is_shorthand() {
-		property.longhands().len()
+	if contains_deferred_function(raw) {
+		return Ok(vec![Declaration {
+			property,
+			value: DeclValue::Unresolved(raw.into()),
+			important,
+		}]);
+	}
+	let mut out = if property.is_shorthand() {
+		Vec::new()
 	} else {
-		1
-	});
-	declaration_value_into(property, raw, important, &mut out)
+		Vec::with_capacity(1)
+	};
+	parsed_declaration_value_into(property, raw, important, &mut out)
 		.map_err(|e| value_error(property, &input, &e))?;
 	Ok(out)
 }
@@ -563,9 +570,7 @@ fn scope_query<'i>(input: &mut Parser<'i>) -> ResultAt<'i, crate::RuleCondition>
 /// after folding the math tree. A number may multiply a length, not replace it.
 fn container_px<'i>(input: &mut Parser<'i>) -> ResultAt<'i, f32> {
 	let px = if let Ok(name) = input.try_parse(|i| i.expect_function().cloned()) {
-		let mut buf = [0u8; 64];
-		let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
-		let math = input.parse_nested_block(|i| values::math_fn_str(lower, i))?;
+		let math = input.parse_nested_block(|i| values::math_fn_token(name, i))?;
 		match math.simplify() {
 			crate::Calc::Leaf(length) => length.as_px(),
 			_ => None,
@@ -1337,6 +1342,15 @@ fn declaration_value_into<'i>(
 		out.push(Declaration { property, value: DeclValue::Unresolved(raw.into()), important });
 		return Ok(());
 	}
+	parsed_declaration_value_into(property, raw, important, out)
+}
+
+fn parsed_declaration_value_into<'i>(
+	property: Property,
+	raw: &'i str,
+	important: bool,
+	out: &mut Vec<Declaration>,
+) -> ResultAt<'i, ()> {
 	let mut input = Parser::new(raw);
 	if property.is_shorthand() {
 		let mark = out.len();

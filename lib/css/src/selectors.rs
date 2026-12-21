@@ -9,6 +9,7 @@
 //! complex selectors.
 
 use std::{
+	borrow::Cow,
 	cmp::Ordering,
 	hash::{Hash, Hasher},
 	sync::Arc,
@@ -966,17 +967,31 @@ pub fn nested_selector_list<'i>(
 		return reject!("error.rules_cannot_nest_inside_a_pseudo_element_s");
 	}
 	let amp = unpack(parents.iter().map(|p| p.specificity).max().unwrap_or(0));
-	let mut out = Vec::new();
-	loop {
-		input.skip_whitespace();
-		let draft = input.parse_until_before(Delimiter::Comma, |i| draft(i, Place::Nested))?;
-		draft.nest(parents, amp, &mut out)?;
-		match input.next() {
-			Err(_) => return Ok(out),
-			Ok(&Token::Comma) => {},
-			Ok(_) => unreachable!(),
+	// Stream directly when there is at most one parent (1:1 expansion, never
+	// fans out). With multiple parents, parse and validate the full comma list
+	// before expanding so a later error cannot trigger Cartesian-product work.
+	if parents.len() <= 1 {
+		let mut out = Vec::new();
+		loop {
+			input.skip_whitespace();
+			let draft = input.parse_until_before(Delimiter::Comma, |i| draft(i, Place::Nested))?;
+			draft.nest(parents, amp, &mut out)?;
+			match input.next() {
+				Err(_) => return Ok(out),
+				Ok(&Token::Comma) => {},
+				Ok(_) => unreachable!(),
+			}
 		}
 	}
+	let drafts = input.parse_comma_separated(|i| draft(i, Place::Nested))?;
+	for draft in &drafts {
+		draft.validate_nested()?;
+	}
+	let mut out = Vec::with_capacity(drafts.len() * parents.len());
+	for draft in drafts {
+		draft.nest(parents, amp, &mut out)?;
+	}
+	Ok(out)
 }
 
 /// Where a selector stands, which decides what it may hold.
@@ -1047,6 +1062,15 @@ impl Draft {
 		add(own, (0, 0, u32::from(self.pseudo_element.is_some())))
 	}
 
+	/// Checks that a nested selector does not combine a leading combinator
+	/// with `&`.
+	fn validate_nested<'i>(&self) -> ResultAt<'i, ()> {
+		if !self.amps.is_empty() && self.leading.is_some() {
+			return reject!("error.a_nested_selector_starting_with_a_combinator_cannot");
+		}
+		Ok(())
+	}
+
 	/// Pushes this selector resolved against `parents` (`amp`: what one `&`
 	/// counts) onto `out`.
 	fn nest<'i>(
@@ -1055,10 +1079,8 @@ impl Draft {
 		amp: (u32, u32, u32),
 		out: &mut Vec<Selector>,
 	) -> ResultAt<'i, ()> {
+		self.validate_nested()?;
 		let amps = count(self.amps.len());
-		if amps > 0 && self.leading.is_some() {
-			return reject!("error.a_nested_selector_starting_with_a_combinator_cannot");
-		}
 		let mut specificity = self.own_specificity();
 		for _ in 0..amps.max(1) {
 			specificity = add(specificity, amp);
@@ -1092,7 +1114,7 @@ impl Draft {
 				for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
 					if i != amp_index {
 						parts.push((combinator, compound));
-					} else if !splice_into(&mut parts, combinator, &parent.parts, compound) {
+					} else if !splice_into(&mut parts, combinator, &parent.parts, Cow::Owned(compound)) {
 						return Ok(());
 					}
 				}
@@ -1140,14 +1162,15 @@ impl Draft {
 	}
 }
 
-/// Appends `parent` standing for `&` onto `out`, moving `extra` into the
-/// parent's subject without cloning `extra`. Returns `false` when the subject
-/// and `extra` exclude each other.
+/// Appends a parent selector standing for `&` onto `out`: the parent's first
+/// compound takes `combinator`, and its subject also gets `extra` (what is
+/// written next to `&`). Returns `false` when the subject and `extra` exclude
+/// each other (two different types or ids): that expansion never matches.
 fn splice_into(
 	out: &mut Vec<(Combinator, Compound)>,
 	combinator: Combinator,
 	parent: &[(Combinator, Compound)],
-	extra: Compound,
+	extra: Cow<'_, Compound>,
 ) -> bool {
 	let Some(((last_c, last_compound), init)) = parent.split_last() else {
 		return true;
@@ -1158,24 +1181,56 @@ fn splice_into(
 	}
 	let c = if init.is_empty() { combinator } else { *last_c };
 	let mut subject = last_compound.clone();
-	for (mine, theirs) in [(&mut subject.tag, extra.tag), (&mut subject.id, extra.id)] {
-		match (&*mine, theirs) {
-			(Some(a), Some(b)) if *a != b => return false,
-			(None, Some(b)) => *mine = Some(b),
-			_ => {},
+	for (mine, theirs) in [(&subject.tag, &extra.tag), (&subject.id, &extra.id)] {
+		if let (Some(a), Some(b)) = (mine, theirs)
+			&& a != b
+		{
+			return false;
 		}
 	}
-	if !extra.classes.is_empty() {
-		subject.classes.extend(extra.classes.into_vec());
-	}
-	if !extra.attrs.is_empty() {
-		subject.attrs.extend(extra.attrs.into_vec());
-	}
-	if !extra.pseudo.is_empty() {
-		subject.pseudo.extend(extra.pseudo.into_vec());
+	match extra {
+		Cow::Owned(extra) => {
+			if subject.tag.is_none() {
+				subject.tag = extra.tag;
+			}
+			if subject.id.is_none() {
+				subject.id = extra.id;
+			}
+			extend_list_owned(&mut subject.classes, extra.classes);
+			extend_list_owned(&mut subject.attrs, extra.attrs);
+			extend_list_owned(&mut subject.pseudo, extra.pseudo);
+		},
+		Cow::Borrowed(extra) => {
+			if subject.tag.is_none() {
+				subject.tag.clone_from(&extra.tag);
+			}
+			if subject.id.is_none() {
+				subject.id.clone_from(&extra.id);
+			}
+			if !extra.classes.is_empty() {
+				subject.classes.extend(extra.classes.iter().cloned());
+			}
+			if !extra.attrs.is_empty() {
+				subject.attrs.extend(extra.attrs.iter().cloned());
+			}
+			if !extra.pseudo.is_empty() {
+				subject.pseudo.extend(extra.pseudo.iter().cloned());
+			}
+		},
 	}
 	out.push((c, subject));
 	true
+}
+
+fn extend_list_owned<T: Clone>(dst: &mut CssList<T>, src: CssList<T>) {
+	if src.is_empty() {
+		return;
+	}
+	if dst.is_empty() {
+		*dst = src;
+	} else {
+		dst.extend(src.into_vec());
+	}
 }
 
 /// `parts` followed by a parent selector standing for `&`: the parent's
@@ -1190,26 +1245,7 @@ fn splice(
 ) -> Option<Vec<(Combinator, Compound)>> {
 	let mut out = Vec::with_capacity(parts.len() + parent.len());
 	out.extend_from_slice(parts);
-	for (i, (c, compound)) in parent.iter().enumerate() {
-		let c = if i == 0 { combinator } else { *c };
-		if i + 1 < parent.len() {
-			out.push((c, compound.clone()));
-			continue;
-		}
-		let mut subject = compound.clone();
-		for (mine, theirs) in [(&mut subject.tag, &extra.tag), (&mut subject.id, &extra.id)] {
-			match (&*mine, theirs) {
-				(Some(a), Some(b)) if a != b => return None,
-				(None, Some(b)) => *mine = Some(b.clone()),
-				_ => {},
-			}
-		}
-		subject.classes.extend(extra.classes.iter().cloned());
-		subject.attrs.extend(extra.attrs.iter().cloned());
-		subject.pseudo.extend(extra.pseudo.iter().cloned());
-		out.push((c, subject));
-	}
-	Some(out)
+	splice_into(&mut out, combinator, parent, Cow::Borrowed(extra)).then_some(out)
 }
 
 /// Parses one complex selector standing at `place`.

@@ -133,6 +133,36 @@ fn expansions_that_cannot_match_are_dropped() {
 	assert_eq!(selector.parts, parse_selectors("span").unwrap()[0].parts);
 	// `span:is(div, span)`: the type written plus the parent's.
 	assert_eq!(selector.specificity, pack_specificity((0, 0, 2)));
+
+	// One-parent fast path drops impossible tag/id conflicts identically and
+	// preserves compatible splices.
+	for css in ["div{span&{color:red}}", "#a{#b&{color:red}}"] {
+		let sheet = parse(css);
+		let [rule] = sheet.rules.as_slice() else {
+			panic!("{css}: {:#?}", sheet.rules)
+		};
+		assert!(rule.selectors.is_empty(), "{css}: {:?}", rule.selectors);
+	}
+	let sheet = parse("div{div&.active{color:red}}");
+	let [rule] = sheet.rules.as_slice() else {
+		panic!("{:#?}", sheet.rules)
+	};
+	let [selector] = rule.selectors.as_slice() else {
+		panic!("{:#?}", rule.selectors)
+	};
+	assert_eq!(selector.parts, parse_selectors("div.active").unwrap()[0].parts);
+	assert_eq!(selector.specificity, pack_specificity((0, 1, 2)));
+}
+
+#[test]
+fn multi_parent_invalid_trailing_selector_rejects_whole_list() {
+	let (sheet, errs) = stencil_css::parse_stylesheet(".a,.b,.c{& & &,> &{color:red}}", "test.css");
+	assert!(sheet.rules.is_empty());
+	assert!(!errs.is_empty());
+	let (sheet, errs) =
+		stencil_css::parse_stylesheet(".a,.b,.c{& & &,.ok,123bad{color:red}}", "test.css");
+	assert!(sheet.rules.is_empty());
+	assert!(!errs.is_empty());
 }
 
 #[test]

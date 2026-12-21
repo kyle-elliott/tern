@@ -1841,7 +1841,7 @@ pub fn length_from_unit(value: f32, unit: &str, dpi: f32) -> Option<Length> {
 }
 
 /// Whether `name` is a math function we evaluate.
-fn is_math_fn(name: &str) -> bool {
+pub(crate) fn is_math_fn(name: &str) -> bool {
 	["calc", "min", "max", "clamp"]
 		.iter()
 		.any(|f| name.eq_ignore_ascii_case(f))
@@ -1877,9 +1877,7 @@ fn length_token<'i>(
 		Token::Percentage { unit_value, .. } => Ok(Length::Percent(unit_value * 100.0)),
 		Token::Number { value, .. } if unitless || is_zero(value) => Ok(Length::Px(value)),
 		Token::Function(name) if is_math_fn(&name) => {
-			let mut buf = [0u8; 64];
-			let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
-			let calc = input.parse_nested_block(|i| math_fn_with_dpi(lower, i, dpi))?;
+			let calc = input.parse_nested_block(|i| math_fn_token_with_dpi(name, i, dpi))?;
 			Ok(Length::from_calc(calc))
 		},
 		t => unexpected(t),
@@ -1888,27 +1886,42 @@ fn length_token<'i>(
 
 /// Parses the arguments of `calc()` / `min()` / `max()` / `clamp()`.
 pub fn math_fn<'i>(name: String, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
-	math_fn_with_dpi(&name, input, 96.0)
+	math_fn_known(&name, input, 96.0)
+		.unwrap_or_else(|| reject!("error.unsupported_math_function", name = name))
 }
 
-/// Parses the arguments of `calc()` / `min()` / `max()` / `clamp()` without
-/// requiring an owned name buffer.
-pub(crate) fn math_fn_str<'i>(name: &str, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
-	math_fn_with_dpi(name, input, 96.0)
+/// Parses the arguments of `calc()` / `min()` / `max()` / `clamp()` from a
+/// function token, preserving the lowercased token name on error.
+pub(crate) fn math_fn_token<'i>(name: CowRcStr<'i>, input: &mut Parser<'i>) -> ResultAt<'i, Calc> {
+	math_fn_token_with_dpi(name, input, 96.0)
 }
 
-fn math_fn_with_dpi<'i>(name: &str, input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
-	match name {
-		"calc" => calc_sum(input, dpi),
-		"min" | "max" => {
-			let items = input.parse_comma_separated(|i| calc_sum(i, dpi))?;
-			Ok(if name == "min" {
-				Calc::Min(items.into())
-			} else {
-				Calc::Max(items.into())
-			})
-		},
-		"clamp" => {
+fn math_fn_token_with_dpi<'i>(
+	name: CowRcStr<'i>,
+	input: &mut Parser<'i>,
+	dpi: f32,
+) -> ResultAt<'i, Calc> {
+	math_fn_known(&name, input, dpi)
+		.unwrap_or_else(|| reject!("error.unsupported_math_function", name = Text::Lowercase(name)))
+}
+
+fn math_fn_known<'i>(name: &str, input: &mut Parser<'i>, dpi: f32) -> Option<ResultAt<'i, Calc>> {
+	if name.eq_ignore_ascii_case("calc") {
+		Some(calc_sum(input, dpi))
+	} else if name.eq_ignore_ascii_case("min") {
+		Some(
+			input
+				.parse_comma_separated(|i| calc_sum(i, dpi))
+				.map(|items| Calc::Min(items.into())),
+		)
+	} else if name.eq_ignore_ascii_case("max") {
+		Some(
+			input
+				.parse_comma_separated(|i| calc_sum(i, dpi))
+				.map(|items| Calc::Max(items.into())),
+		)
+	} else if name.eq_ignore_ascii_case("clamp") {
+		Some((|| {
 			let mut items = input.parse_comma_separated(|i| calc_sum(i, dpi))?;
 			if items.len() != 3 {
 				return reject!("error.clamp_takes_three_arguments");
@@ -1917,8 +1930,9 @@ fn math_fn_with_dpi<'i>(name: &str, input: &mut Parser<'i>, dpi: f32) -> ResultA
 			let value = items.pop().unwrap_or(Calc::Number(0.0));
 			let min = items.pop().unwrap_or(Calc::Number(0.0));
 			Ok(Calc::Max([min, Calc::Min([value, max].into())].into()))
-		},
-		_ => reject!("error.unsupported_math_function", name = name.to_owned()),
+		})())
+	} else {
+		None
 	}
 }
 
@@ -1976,9 +1990,7 @@ fn calc_value<'i>(input: &mut Parser<'i>, dpi: f32) -> ResultAt<'i, Calc> {
 		Token::Percentage { unit_value, .. } => Ok(Calc::Leaf(Length::Percent(unit_value * 100.0))),
 		Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, dpi)),
 		Token::Function(name) if is_math_fn(&name) => {
-			let mut buf = [0u8; 64];
-			let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
-			input.parse_nested_block(|i| math_fn_with_dpi(lower, i, dpi))
+			input.parse_nested_block(|i| math_fn_token_with_dpi(name, i, dpi))
 		},
 		t => unexpected(t),
 	}
@@ -3511,9 +3523,7 @@ fn length_no_percentage_with_dpi<'i>(
 	let value = match token {
 		Token::Percentage { .. } => return reject!("error.expected_a_length_not_a_percentage"),
 		Token::Function(name) if is_math_fn(&name) => {
-			let mut buf = [0u8; 64];
-			let lower = crate::ascii_lower(&name, &mut buf).unwrap_or("");
-			let calc = input.parse_nested_block(|i| math_fn_with_dpi(lower, i, dpi))?;
+			let calc = input.parse_nested_block(|i| math_fn_token_with_dpi(name, i, dpi))?;
 			if calc_has_percentage(&calc) {
 				return reject!("error.expected_a_length_not_a_percentage");
 			}

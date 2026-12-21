@@ -1139,6 +1139,37 @@ fn parse_comma_small<'i, T, const N: usize>(
 	}
 }
 
+/// Converts a stack-backed `SmallVec<[T; 4]>` into a [`CssShared`] without
+/// allocating an intermediate `Vec` for inline lists (up to 4 items), and
+/// reusing the spilled buffer directly for longer lists.
+fn shared_from_small<T>(items: SmallVec<[T; 4]>) -> CssShared<T> {
+	let arc: Arc<[T]> = match items.len() {
+		0 => return CssShared::Static(&[]),
+		1 => {
+			let mut it = items.into_iter();
+			Arc::from([it.next().expect("len 1")])
+		},
+		2 => {
+			let mut it = items.into_iter();
+			Arc::from([it.next().expect("len 2"), it.next().expect("len 2")])
+		},
+		3 => {
+			let mut it = items.into_iter();
+			Arc::from([
+				it.next().expect("len 3"),
+				it.next().expect("len 3"),
+				it.next().expect("len 3"),
+			])
+		},
+		4 => match items.into_inner() {
+			Ok(arr) => Arc::from(arr),
+			Err(v) => Arc::from(v.into_vec()),
+		},
+		_ => Arc::from(items.into_vec()),
+	};
+	CssShared::from(arc)
+}
+
 /// Parses a comma-separated list directly into a [`CssShared`] without an
 /// intermediate heap `Vec` for lists up to 4 items.
 fn parse_comma_shared<'i, T>(
@@ -1156,7 +1187,7 @@ fn parse_comma_shared<'i, T>(
 		input.skip_whitespace();
 		items.push(input.parse_until_before(Delimiter::Comma, &mut parse)?);
 		match input.next() {
-			Err(_) => return Ok(CssShared::from(Arc::from_iter(items))),
+			Err(_) => return Ok(shared_from_small(items)),
 			Ok(&Token::Comma) => {},
 			Ok(_) => unreachable!(),
 		}
@@ -1182,7 +1213,11 @@ fn shared_image(image: Image) -> CssShared<Image> {
 }
 
 fn shared_position(pos: Position) -> CssShared<Position> {
-	if pos == DEFAULT_POSITIONS[0] {
+	if matches!(
+		(&pos.x, &pos.y),
+		(Length::Percent(x), Length::Percent(y))
+			if x.to_bits() == 0.0_f32.to_bits() && y.to_bits() == 0.0_f32.to_bits()
+	) {
 		CssShared::Static(DEFAULT_POSITIONS)
 	} else {
 		CssShared::from(Arc::from([pos]))
@@ -1190,7 +1225,7 @@ fn shared_position(pos: Position) -> CssShared<Position> {
 }
 
 fn shared_size(size: BgSize) -> CssShared<BgSize> {
-	if size == DEFAULT_SIZES[0] {
+	if matches!(size, BgSize::Explicit(None, None)) {
 		CssShared::Static(DEFAULT_SIZES)
 	} else {
 		CssShared::from(Arc::from([size]))
@@ -1291,7 +1326,7 @@ fn kw_set<'i>(input: &mut Parser<'i>, alone: K, allowed: &[K]) -> ResultAt<'i, V
 	if list.is_empty() {
 		return reject!("error.expected_a_keyword");
 	}
-	Ok(Value::Keywords(CssShared::from(Arc::from_iter(list))))
+	Ok(Value::Keywords(CssShared::from(Arc::from_iter(list.iter().copied()))))
 }
 
 /// Parses `contain`: `none | strict | content | [size || inline-size ||
@@ -2806,49 +2841,49 @@ fn layers<'i>(
 	if layers.iter().take(last).any(|l| l.color.is_some()) {
 		return reject!("error.only_the_final_background_layer_may_have_a");
 	}
-	let mut images = SmallVec::<[Image; 4]>::new();
-	let mut positions = SmallVec::<[Position; 4]>::new();
-	let mut sizes = SmallVec::<[BgSize; 4]>::new();
-	let mut repeats = SmallVec::<[BgRepeat; 4]>::new();
-	let mut origins = SmallVec::<[K; 4]>::new();
-	let mut clips = SmallVec::<[K; 4]>::new();
-	let mut composites = SmallVec::<[K; 4]>::new();
-	let mut modes = SmallVec::<[K; 4]>::new();
-	let mut color = Value::Color(Rgba::TRANSPARENT);
-	for l in layers {
-		images.push(l.image);
-		positions.push(l.position);
-		sizes.push(l.size);
-		repeats.push(l.repeat);
-		origins.push(l.origin.unwrap_or(default_origin));
-		clips.push(l.clip.unwrap_or(K::BorderBox));
-		if mask {
-			composites.push(l.composite);
-			modes.push(l.mode);
-		} else if let Some(c) = l.color {
-			color = c;
-		}
-	}
+	// Stream each column from `layers` via slice iterators (`TrustedLen`),
+	// allocating each output `Arc<[T]>` directly without intermediate `Vec`s.
+	let images = CssShared::from(Arc::from_iter(
+		layers
+			.iter_mut()
+			.map(|l| std::mem::replace(&mut l.image, Image::None)),
+	));
+	let positions = CssShared::from(Arc::from_iter(layers.iter_mut().map(|l| {
+		std::mem::replace(&mut l.position, Position { x: Length::Px(0.0), y: Length::Px(0.0) })
+	})));
+	let sizes = CssShared::from(Arc::from_iter(
+		layers
+			.iter_mut()
+			.map(|l| std::mem::replace(&mut l.size, BgSize::Cover)),
+	));
+	let repeats = CssShared::from(Arc::from_iter(layers.iter().map(|l| l.repeat)));
+	let origins =
+		CssShared::from(Arc::from_iter(layers.iter().map(|l| l.origin.unwrap_or(default_origin))));
+	let clips =
+		CssShared::from(Arc::from_iter(layers.iter().map(|l| l.clip.unwrap_or(K::BorderBox))));
 	if mask {
-		emit(Property::MaskImage, Value::Images(CssShared::from(Arc::from_iter(images))));
-		emit(Property::MaskPosition, Value::Positions(CssShared::from(Arc::from_iter(positions))));
-		emit(Property::MaskSize, Value::Sizes(CssShared::from(Arc::from_iter(sizes))));
-		emit(Property::MaskRepeat, Value::Repeats(CssShared::from(Arc::from_iter(repeats))));
-		emit(Property::MaskOrigin, Value::Keywords(CssShared::from(Arc::from_iter(origins))));
-		emit(Property::MaskClip, Value::Keywords(CssShared::from(Arc::from_iter(clips))));
-		emit(Property::MaskComposite, Value::Keywords(CssShared::from(Arc::from_iter(composites))));
-		emit(Property::MaskMode, Value::Keywords(CssShared::from(Arc::from_iter(modes))));
+		let composites = CssShared::from(Arc::from_iter(layers.iter().map(|l| l.composite)));
+		let modes = CssShared::from(Arc::from_iter(layers.iter().map(|l| l.mode)));
+		emit(Property::MaskImage, Value::Images(images));
+		emit(Property::MaskPosition, Value::Positions(positions));
+		emit(Property::MaskSize, Value::Sizes(sizes));
+		emit(Property::MaskRepeat, Value::Repeats(repeats));
+		emit(Property::MaskOrigin, Value::Keywords(origins));
+		emit(Property::MaskClip, Value::Keywords(clips));
+		emit(Property::MaskComposite, Value::Keywords(composites));
+		emit(Property::MaskMode, Value::Keywords(modes));
 	} else {
+		let color = layers
+			.last_mut()
+			.and_then(|l| l.color.take())
+			.unwrap_or(Value::Color(Rgba::TRANSPARENT));
 		emit(Property::BackgroundColor, color);
-		emit(Property::BackgroundImage, Value::Images(CssShared::from(Arc::from_iter(images))));
-		emit(
-			Property::BackgroundPosition,
-			Value::Positions(CssShared::from(Arc::from_iter(positions))),
-		);
-		emit(Property::BackgroundSize, Value::Sizes(CssShared::from(Arc::from_iter(sizes))));
-		emit(Property::BackgroundRepeat, Value::Repeats(CssShared::from(Arc::from_iter(repeats))));
-		emit(Property::BackgroundOrigin, Value::Keywords(CssShared::from(Arc::from_iter(origins))));
-		emit(Property::BackgroundClip, Value::Keywords(CssShared::from(Arc::from_iter(clips))));
+		emit(Property::BackgroundImage, Value::Images(images));
+		emit(Property::BackgroundPosition, Value::Positions(positions));
+		emit(Property::BackgroundSize, Value::Sizes(sizes));
+		emit(Property::BackgroundRepeat, Value::Repeats(repeats));
+		emit(Property::BackgroundOrigin, Value::Keywords(origins));
+		emit(Property::BackgroundClip, Value::Keywords(clips));
 	}
 	Ok(())
 }
@@ -2932,7 +2967,7 @@ fn font_variant<'i>(
 	let numeric = if numeric.is_empty() {
 		Value::Keyword(K::Normal)
 	} else {
-		Value::Keywords(CssShared::from(Arc::from_iter(numeric)))
+		Value::Keywords(CssShared::from(Arc::from_iter(numeric.iter().copied())))
 	};
 	emit(Property::FontVariantLigatures, ligatures);
 	emit(Property::FontVariantCaps, Value::Keyword(caps));
@@ -3204,26 +3239,26 @@ fn transition<'i>(
 		emit(Property::TransitionDelay, Value::Times(shared_time(item.delay)));
 		return Ok(());
 	}
-	let mut properties = SmallVec::<[TransitionTarget; 4]>::new();
-	let mut durations = SmallVec::<[f32; 4]>::new();
-	let mut timings = SmallVec::<[TimingFunction; 4]>::new();
-	let mut delays = SmallVec::<[f32; 4]>::new();
-	for item in items {
-		properties.push(item.property);
-		durations.push(item.duration);
-		timings.push(item.timing);
-		delays.push(item.delay);
-	}
 	emit(
 		Property::TransitionProperty,
-		Value::TransitionProperties(CssShared::from(Arc::from_iter(properties))),
+		Value::TransitionProperties(CssShared::from(Arc::from_iter(
+			items
+				.iter_mut()
+				.map(|item| std::mem::replace(&mut item.property, TransitionTarget::None)),
+		))),
 	);
-	emit(Property::TransitionDuration, Value::Times(CssShared::from(Arc::from_iter(durations))));
+	emit(
+		Property::TransitionDuration,
+		Value::Times(CssShared::from(Arc::from_iter(items.iter().map(|item| item.duration)))),
+	);
 	emit(
 		Property::TransitionTimingFunction,
-		Value::Timings(CssShared::from(Arc::from_iter(timings))),
+		Value::Timings(CssShared::from(Arc::from_iter(items.iter().map(|item| item.timing)))),
 	);
-	emit(Property::TransitionDelay, Value::Times(CssShared::from(Arc::from_iter(delays))));
+	emit(
+		Property::TransitionDelay,
+		Value::Times(CssShared::from(Arc::from_iter(items.iter().map(|item| item.delay)))),
+	);
 	Ok(())
 }
 
@@ -3356,38 +3391,56 @@ fn animation<'i>(
 		);
 		return Ok(());
 	}
-	let mut names = SmallVec::<[Option<CssText>; 4]>::new();
-	let mut durations = SmallVec::<[f32; 4]>::new();
-	let mut timings = SmallVec::<[TimingFunction; 4]>::new();
-	let mut delays = SmallVec::<[f32; 4]>::new();
-	let mut counts = SmallVec::<[f32; 4]>::new();
-	let mut directions = SmallVec::<[K; 4]>::new();
-	let mut fills = SmallVec::<[K; 4]>::new();
-	let mut states = SmallVec::<[K; 4]>::new();
-	for item in items {
-		names.push(item.name);
-		durations.push(item.duration.unwrap_or(0.0));
-		timings.push(item.timing.unwrap_or(TimingFunction::EASE));
-		delays.push(item.delay.unwrap_or(0.0));
-		counts.push(item.count.unwrap_or(1.0));
-		directions.push(item.direction.unwrap_or(K::Normal));
-		fills.push(item.fill.unwrap_or(K::None));
-		states.push(item.state.unwrap_or(K::Running));
-	}
-	emit(Property::AnimationName, Value::AnimationNames(CssShared::from(Arc::from_iter(names))));
-	emit(Property::AnimationDuration, Value::Times(CssShared::from(Arc::from_iter(durations))));
+	emit(
+		Property::AnimationName,
+		Value::AnimationNames(CssShared::from(Arc::from_iter(
+			items.iter_mut().map(|item| item.name.take()),
+		))),
+	);
+	emit(
+		Property::AnimationDuration,
+		Value::Times(CssShared::from(Arc::from_iter(
+			items.iter().map(|item| item.duration.unwrap_or(0.0)),
+		))),
+	);
 	emit(
 		Property::AnimationTimingFunction,
-		Value::Timings(CssShared::from(Arc::from_iter(timings))),
+		Value::Timings(CssShared::from(Arc::from_iter(
+			items
+				.iter()
+				.map(|item| item.timing.unwrap_or(TimingFunction::EASE)),
+		))),
 	);
-	emit(Property::AnimationDelay, Value::Times(CssShared::from(Arc::from_iter(delays))));
+	emit(
+		Property::AnimationDelay,
+		Value::Times(CssShared::from(Arc::from_iter(
+			items.iter().map(|item| item.delay.unwrap_or(0.0)),
+		))),
+	);
 	emit(
 		Property::AnimationIterationCount,
-		Value::IterationCounts(CssShared::from(Arc::from_iter(counts))),
+		Value::IterationCounts(CssShared::from(Arc::from_iter(
+			items.iter().map(|item| item.count.unwrap_or(1.0)),
+		))),
 	);
-	emit(Property::AnimationDirection, Value::Keywords(CssShared::from(Arc::from_iter(directions))));
-	emit(Property::AnimationFillMode, Value::Keywords(CssShared::from(Arc::from_iter(fills))));
-	emit(Property::AnimationPlayState, Value::Keywords(CssShared::from(Arc::from_iter(states))));
+	emit(
+		Property::AnimationDirection,
+		Value::Keywords(CssShared::from(Arc::from_iter(
+			items.iter().map(|item| item.direction.unwrap_or(K::Normal)),
+		))),
+	);
+	emit(
+		Property::AnimationFillMode,
+		Value::Keywords(CssShared::from(Arc::from_iter(
+			items.iter().map(|item| item.fill.unwrap_or(K::None)),
+		))),
+	);
+	emit(
+		Property::AnimationPlayState,
+		Value::Keywords(CssShared::from(Arc::from_iter(
+			items.iter().map(|item| item.state.unwrap_or(K::Running)),
+		))),
+	);
 	Ok(())
 }
 
